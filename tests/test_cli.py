@@ -19,11 +19,16 @@ class CliTests(unittest.TestCase):
         self.assertIsNone(args.keep_awake)
         self.assertIsNone(args.keep_awake_lease_seconds)
         self.assertIsNone(args.auto_mode_fallback_seconds)
+        self.assertIsNone(args.auto_mode)
 
     def test_auto_mode_fallback_override(self):
         args = self.parser.parse_args(["--auto-mode-fallback-seconds", "90"])
 
         self.assertEqual(args.auto_mode_fallback_seconds, 90.0)
+
+    def test_auto_mode_command_line_overrides(self):
+        self.assertTrue(self.parser.parse_args(["--auto-mode"]).auto_mode)
+        self.assertFalse(self.parser.parse_args(["--no-auto-mode"]).auto_mode)
 
     def test_keep_awake_command_line_overrides(self):
         args = self.parser.parse_args(

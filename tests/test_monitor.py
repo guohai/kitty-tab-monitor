@@ -1,7 +1,7 @@
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from kitty_tab_monitor.detector import WindowState, signature
 from kitty_tab_monitor.monitor import Monitor
@@ -41,10 +41,15 @@ def make_config(**overrides):
         "send_denylist": [],
         "window_title_include": [],
         "window_title_exclude": [],
+        "extra_decision_patterns": [],
+        "extra_password_patterns": [],
+        "extra_running_patterns": [],
+        "extra_continuation_values": [],
         "max_send_len": 120,
         "max_actions_per_min": 6,
         "min_confidence": 0.55,
         "dry_run": False,
+        "auto_mode": False,
         "model": "test-model",
         "poll_interval": 1.0,
         "action_cooldown": 8.0,
@@ -95,14 +100,14 @@ class MonitorActionTests(unittest.TestCase):
 
         self.assertEqual(
             messages[0],
-            "starting: version=0.2.2 build_date=2026-09-04 model=test-model "
-            "dry_run=False poll=1.0s socket=(auto-discover) "
+            "starting: version=0.3.0 build_date=2026-09-06 model=test-model "
+            "dry_run=False auto_mode=False poll=1.0s socket=(auto-discover) "
             "auto_fallback=120s "
             "keep_awake=disabled lease=600s",
         )
 
     @patch("kitty_tab_monitor.monitor.time.monotonic")
-    def test_rate_limited_auto_mode_switches_to_manual_once_after_two_minutes(
+    def test_failed_auto_mode_switches_to_manual_once_after_fallback(
         self, monotonic
     ):
         monotonic.side_effect = [100.0, 219.9, 220.0, 300.0, 400.0]
@@ -119,25 +124,125 @@ class MonitorActionTests(unittest.TestCase):
         )
         monitor.rc.get_text.return_value = screen
 
-        self.assertTrue(monitor._recover_from_auto_mode_rate_limit(window, screen))
-        self.assertTrue(monitor._recover_from_auto_mode_rate_limit(window, screen))
+        self.assertTrue(monitor._recover_from_auto_mode_failure(window, screen))
+        self.assertTrue(monitor._recover_from_auto_mode_failure(window, screen))
         monitor.rc.send_key.assert_not_called()
 
-        self.assertTrue(monitor._recover_from_auto_mode_rate_limit(window, screen))
-        self.assertTrue(monitor._recover_from_auto_mode_rate_limit(window, screen))
+        self.assertTrue(monitor._recover_from_auto_mode_failure(window, screen))
+        self.assertTrue(monitor._recover_from_auto_mode_failure(window, screen))
 
         monitor.rc.focus_tab.assert_not_called()
         monitor.rc.send_key.assert_called_once_with(11, "shift+tab")
         monitor.awake.renew.assert_called_once_with()
         details = json.loads(messages[-1].split(" :: ", 1)[1])
         self.assertEqual(details["action"], "Shift+Tab")
+        self.assertEqual(details["reason"], "auto mode unavailable for 120s")
 
         self.assertFalse(
-            monitor._recover_from_auto_mode_rate_limit(window, "manual mode")
+            monitor._recover_from_auto_mode_failure(window, "manual mode")
         )
-        self.assertTrue(monitor._recover_from_auto_mode_rate_limit(window, screen))
+        self.assertTrue(monitor._recover_from_auto_mode_failure(window, screen))
         self.assertFalse(monitor.auto_mode_failures[11]["handled"])
         monitor.rc.send_key.assert_called_once()
+
+    def test_new_prompt_is_not_blocked_by_stale_auto_mode_rate_limit(self):
+        monitor = self.make_monitor()
+        window = {"window_id": 11, "tab_id": 4}
+        screen = (
+            "Error: claude-opus-5 is temporarily unavailable (rate-limited), so "
+            "auto mode cannot determine the safety of Agent right now.\n\n"
+            "Agent(Documentation task)\n"
+            "Do you want to proceed?\n"
+            "1. Yes\n"
+            "2. Yes, and don't ask again for Agent commands in /home/user/Dev/app\n"
+            "3. No"
+        )
+        monitor.auto_mode_failures[11] = {"first_seen": 100.0, "handled": True}
+
+        self.assertFalse(monitor._recover_from_auto_mode_failure(window, screen))
+        self.assertNotIn(11, monitor.auto_mode_failures)
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_classifier_retry_offer_switches_manual_then_retries(self, decide_mock):
+        messages = []
+        monitor = self.make_monitor(logger=messages.append)
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        auto_screen = (
+            "The classifier is blocking every execution again, including SSH.\n"
+            'Or say "retry" when you would rather I run it.\n\n'
+            "❯\n"
+            "auto mode on (shift+tab to cycle) - for agents"
+        )
+        manual_screen = auto_screen.replace("auto mode on", "manual mode on")
+        monitor.rc.get_text.return_value = auto_screen
+        monitor.rc.send_key.return_value = True
+        monitor.rc.send_text.return_value = True
+
+        monitor.tick()
+        monitor.tick()
+
+        monitor.rc.send_key.assert_called_once_with(11, "shift+tab")
+        monitor.rc.send_text.assert_not_called()
+        decide_mock.assert_not_called()
+
+        monitor.rc.get_text.return_value = manual_screen
+        monitor.tick()
+        monitor.tick()
+
+        monitor.rc.send_text.assert_called_once_with(11, "retry\r")
+        monitor.rc.focus_tab.assert_not_called()
+        monitor.rc.focus_window.assert_not_called()
+        decide_mock.assert_not_called()
+        self.assertIn("SENT Shift+Tab", messages[-2])
+        self.assertIn("SENT 'retry\\r'", messages[-1])
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_classifier_blocked_another_retry_wording_switches_mode(
+        self, decide_mock
+    ):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        monitor.rc.get_text.return_value = (
+            "Still classifier-blocked on my side.\n"
+            "The commit-and-push one-liner is ready whenever you are.\n"
+            "Or another 'retry' in a bit.\n\n"
+            "❯\n"
+            "auto mode on (shift+tab to cycle) - for agents"
+        )
+        monitor.rc.send_key.return_value = True
+
+        monitor.tick()
+        monitor.tick()
+
+        monitor.rc.send_key.assert_called_once_with(11, "shift+tab")
+        monitor.rc.send_text.assert_not_called()
+        decide_mock.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_classifier_retry_offer_requires_empty_input_and_auto_mode(
+        self, decide_mock
+    ):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        monitor.rc.get_text.return_value = (
+            "The classifier is blocking every execution again.\n"
+            'Say "retry" when you want me to run it.\n\n'
+            "❯ existing input\n"
+            "manual mode on - for agents"
+        )
+
+        monitor.tick()
+        monitor.tick()
+
+        monitor.rc.send_key.assert_not_called()
+        monitor.rc.send_text.assert_not_called()
+        decide_mock.assert_not_called()
 
     @patch.object(Monitor, "_handle")
     def test_screen_changes_renew_one_shared_lease(self, _handle):
@@ -152,10 +257,191 @@ class MonitorActionTests(unittest.TestCase):
         monitor.tick()
 
         self.assertEqual(monitor.awake.tick.call_count, 3)
-        self.assertEqual(monitor.awake.renew.call_count, 2)
+        self.assertEqual(monitor.awake.renew.call_count, 1)
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_implicit_confirmation_reaches_llm_and_sends_answer(self, decide_mock):
+        decide_mock.return_value = ({
+            "is_waiting": True,
+            "action": "type",
+            "text_to_send": "yes",
+            "press_enter": True,
+            "confidence": 0.95,
+            "reason": "approve proposed design",
+        }, None)
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        prompt = (
+            "That's the whole design. If it looks right, I'll write the spec, "
+            "self-review, commit, and hand it to you before planning.\n\n"
+            "Finished in 14s\n\n❯"
+        )
+        monitor.rc.get_text.return_value = prompt
+        monitor.rc.send_text.return_value = True
+
+        monitor.tick()
+        monitor.tick()
+
+        decide_mock.assert_called_once()
+        monitor.rc.send_text.assert_called_once_with(11, "yes\r")
+        monitor.rc.focus_tab.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_old_password_transcript_does_not_hide_new_decision(self, decide_mock):
+        decide_mock.return_value = ({
+            "is_waiting": True,
+            "action": "none",
+            "text_to_send": "",
+            "press_enter": False,
+            "confidence": 0.9,
+            "reason": "user preference needed",
+        }, None)
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        monitor.rc.get_text.return_value = (
+            "Enter your password to continue authentication.\n"
+            + "\n".join(f"Completed step {index}." for index in range(8))
+            + "\nDo you want to continue with the safe fallback?\n"
+            "❯\n"
+            "auto mode on · for agents"
+        )
+
+        monitor.tick()
+        monitor.tick()
+
+        decide_mock.assert_called_once()
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_lettered_product_choice_reaches_llm_without_trailing_tasks(
+        self, decide_mock
+    ):
+        decide_mock.return_value = ({
+            "is_waiting": True,
+            "action": "none",
+            "text_to_send": "",
+            "press_enter": False,
+            "confidence": 0.95,
+            "reason": "product decision requires user",
+        }, None)
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        monitor.rc.get_text.return_value = (
+            "Next question - payment rails:\n"
+            "- A. Apple IAP only at launch, with receipt verification\n"
+            "  and the backend flipping the user tier\n"
+            "- B. IAP and Stripe, with webhooks and a customer portal\n"
+            "  plus two entitlement sources to reconcile\n"
+            "- C. Defer the processor while building quotas now\n"
+            "  and wire IAP in a fast-follow slice\n"
+            "My lean: C, because entitlements are the dependency.\n"
+            "✻ Brewed for 20s · done\n"
+            "5 tasks (0 done, 1 in progress, 4 open)\n"
+            "◼ Lingo brainstorm: clarifying questions\n"
+            "◻ Lingo brainstorm: propose approaches\n"
+            "◻ Lingo brainstorm: present design sections\n"
+            "◻ Lingo: write and review spec\n"
+            "◻ Lingo: invoke writing-plans\n"
+            "100% context used\n"
+            "----------------------------------------\n"
+            "❯\n"
+            "----------------------------------------\n"
+            "auto mode on · for agents"
+        )
+
+        monitor.tick()
+        monitor.tick()
+
+        decide_mock.assert_called_once()
+        sent_surface = decide_mock.call_args.args[2]
+        self.assertIn("- A. Apple IAP only", sent_surface)
+        self.assertIn("My lean: C", sent_surface)
+        self.assertNotIn("5 tasks", sent_surface)
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_numbered_approaches_reach_llm_without_trailing_tasks(
+        self, decide_mock
+    ):
+        decide_mock.return_value = ({
+            "is_waiting": True,
+            "action": "none",
+            "text_to_send": "",
+            "press_enter": False,
+            "confidence": 0.95,
+            "reason": "product decision requires user",
+        }, None)
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        monitor.rc.get_text.return_value = (
+            "The remaining decisions cluster into three architectures:\n"
+            "Approach 1 - Generate everything with the LLM.\n"
+            "Approach 2 - Curated core plus personalization (recommended).\n"
+            "Approach 3 - Add a dedicated provider for every function.\n"
+            "Why 2: it provides stable entities while providers remain swappable.\n"
+            "Go with 2? (Or push back on any piece.)\n"
+            "✻ Worked for 44s · done\n"
+            "5 tasks (1 done, 1 in progress, 3 open)\n"
+            "◼ Propose approaches\n"
+            "◻ Present design sections\n"
+            "❯\n"
+            "auto mode on · for agents"
+        )
+
+        monitor.tick()
+        monitor.tick()
+
+        decide_mock.assert_called_once()
+        sent_surface = decide_mock.call_args.args[2]
+        self.assertIn("Approach 1", sent_surface)
+        self.assertIn("Go with 2?", sent_surface)
+        self.assertNotIn("5 tasks", sent_surface)
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_shell_prompt_supersedes_agent_question_in_scrollback(
+        self, decide_mock
+    ):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        monitor.rc.get_text.return_value = (
+            "Approach 1 - First architecture.\n"
+            "Approach 2 - Recommended architecture.\n"
+            "Approach 3 - Third architecture.\n"
+            "Go with 2? (Or push back.)\n"
+            "✻ Worked for 44s · done\n"
+            "# user@host in ~/Dev/project [6:21:21]\n"
+            "$"
+        )
+
+        monitor.tick()
+        monitor.tick()
+
+        decide_mock.assert_not_called()
+        monitor.rc.send_text.assert_not_called()
+        monitor.rc.send_key.assert_not_called()
 
     @patch.object(Monitor, "_handle")
-    def test_unchanged_known_running_task_renews_lease(self, _handle):
+    def test_initial_idle_screen_does_not_start_lease(self, _handle):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        monitor.rc.get_text.return_value = "idle prompt"
+
+        monitor.tick()
+
+        monitor.awake.renew.assert_not_called()
+
+    @patch.object(Monitor, "_handle")
+    def test_unchanged_known_running_task_starts_only_one_hold(self, _handle):
         monitor = self.make_monitor()
         monitor.awake = Mock()
         monitor.rc = Mock()
@@ -169,7 +455,215 @@ class MonitorActionTests(unittest.TestCase):
         monitor.tick()
         monitor.tick()
 
-        self.assertEqual(monitor.awake.renew.call_count, 2)
+        monitor.awake.set_active.assert_called_once_with(True)
+        monitor.awake.renew.assert_not_called()
+
+    @patch.object(Monitor, "_handle")
+    def test_new_running_task_starts_hold_without_screen_output(self, _handle):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        idle = self.window_listing()
+        running = self.window_listing()
+        running[0]["tabs"][0]["windows"][0]["foreground_processes"] = [
+            {"cmdline": ["/usr/bin/python3", "quiet-job.py"]}
+        ]
+        monitor.rc.ls.side_effect = [idle, running, running]
+        monitor.rc.get_text.return_value = "unchanged output"
+
+        monitor.tick()
+        monitor.tick()
+        monitor.tick()
+
+        monitor.awake.set_active.assert_called_once_with(True)
+        monitor.awake.renew.assert_not_called()
+
+    @patch.object(Monitor, "_handle")
+    def test_completed_running_task_releases_hold_to_idle_lease(self, _handle):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        monitor.rc.get_text.side_effect = [
+            "Running…\nauto mode on · esc to interrupt",
+            "Task complete\n❯\nauto mode on · for agents",
+        ]
+
+        monitor.tick()
+        monitor.tick()
+
+        self.assertEqual(
+            monitor.awake.set_active.call_args_list,
+            [call(True), call(False)],
+        )
+
+    @patch.object(Monitor, "_handle")
+    def test_unresolved_decision_holds_inhibitor(self, _handle):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        monitor.rc.get_text.return_value = (
+            "Bash command\n"
+            "echo safe\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "2. No"
+        )
+
+        monitor.tick()
+        monitor.tick()
+
+        monitor.awake.set_active.assert_called_once_with(True)
+
+    @patch.object(Monitor, "_handle")
+    def test_closed_active_window_releases_shared_hold(self, _handle):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.side_effect = [self.window_listing(), []]
+        monitor.rc.get_text.return_value = "Running…\nauto mode on · esc to interrupt"
+
+        monitor.tick()
+        monitor.tick()
+
+        self.assertEqual(
+            monitor.awake.set_active.call_args_list,
+            [call(True), call(False)],
+        )
+
+    @patch.object(Monitor, "_handle")
+    def test_work_moving_between_windows_keeps_shared_hold(self, _handle):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        listing = self.window_listing()
+        listing[0]["tabs"][0]["windows"].append({
+            "id": 12,
+            "title": "second shell",
+            "cwd": "/repo",
+        })
+        monitor.rc.ls.return_value = listing
+        idle = "Task complete\n❯\nauto mode on · for agents"
+        running = "Running…\nauto mode on · esc to interrupt"
+        monitor.rc.get_text.side_effect = [
+            running,
+            idle,
+            idle,
+            running,
+            idle,
+            idle,
+        ]
+
+        monitor.tick()
+        monitor.tick()
+        monitor.tick()
+
+        self.assertEqual(
+            monitor.awake.set_active.call_args_list,
+            [call(True), call(False)],
+        )
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_visible_running_task_does_not_call_llm(self, decide_mock):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        monitor.rc.get_text.return_value = (
+            "Error: claude-opus-5 is temporarily unavailable (rate-limited), so "
+            "auto mode cannot determine the safety of Bash right now. Wait and "
+            "continue with other tasks.\n"
+            "Bash(sleep 540; echo done-waiting)\n"
+            "Running\u2026 (8m 58s)\n"
+            "auto mode on \u00b7 esc to interrupt"
+        )
+
+        monitor.tick()
+        monitor.tick()
+
+        decide_mock.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_pager_with_decision_like_content_never_calls_llm(self, decide_mock):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        monitor.rc.get_text.return_value = (
+            "diff --git a/notes.txt b/notes.txt\n"
+            "+Do you want to proceed?\n"
+            "+1. Yes\n"
+            "+2. No\n"
+            "(END)"
+        )
+
+        monitor.tick()
+        monitor.tick()
+
+        decide_mock.assert_not_called()
+        monitor.rc.send_text.assert_not_called()
+        monitor.rc.send_key.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_completed_numbered_status_never_calls_llm(self, decide_mock):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        monitor.rc.get_text.return_value = (
+            "Where everything stands\n"
+            "1. Phone in hand -> run the on-device checklist.\n"
+            "2. gh auth login -> push branches and open PRs.\n"
+            "3. The independent review stays queued.\n\n"
+            "Crunched for 2m 54s - done\n\n"
+            "❯\n"
+            "auto mode on - for agents\n"
+            '[project] 0:claude* 1:zsh- "task" 16:50 06-Sep-26'
+        )
+
+        monitor.tick()
+        monitor.tick()
+
+        decide_mock.assert_not_called()
+        monitor.rc.send_text.assert_not_called()
+        monitor.rc.send_key.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_same_menu_is_not_resent_after_surrounding_ui_changes(self, decide_mock):
+        decide_mock.return_value = ({
+            "is_waiting": True,
+            "action": "none",
+            "text_to_send": "",
+            "press_enter": False,
+            "confidence": 0.96,
+            "reason": "production change requires review",
+        }, None)
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        prompt = (
+            "Bash command\n"
+            "bash scripts/sync-prod-env.sh\n"
+            "Run shell command\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "2. No\n"
+            "Esc to cancel · Tab to amend"
+        )
+        first = "older transcript\n● Running 1 shell command…\n" + prompt
+        second = "changed transcript\nRunning 1 shell command…\n" + prompt
+        monitor.rc.get_text.side_effect = [first, first, second, second]
+
+        monitor.tick()
+        monitor.tick()
+        monitor.tick()
+        monitor.tick()
+
+        decide_mock.assert_called_once()
+        monitor.rc.send_text.assert_not_called()
+        monitor.rc.send_key.assert_not_called()
 
     @patch.object(Monitor, "_handle")
     def test_disconnected_mosh_status_does_not_renew_lease(self, _handle):
@@ -192,7 +686,7 @@ class MonitorActionTests(unittest.TestCase):
         monitor.tick()
 
         self.assertEqual(monitor.awake.tick.call_count, 3)
-        self.assertEqual(monitor.awake.renew.call_count, 1)
+        monitor.awake.renew.assert_not_called()
 
     def test_extracts_command_without_approval_menu(self):
         screen = """Bash command · from the general-purpose agent
@@ -286,6 +780,387 @@ class MonitorActionTests(unittest.TestCase):
         self.assertEqual(details["action"], "1 + Enter")
         self.assertEqual(details["reason"], "Best routine choice")
 
+    @patch(
+        "kitty_tab_monitor.monitor.decide",
+        return_value=({
+            "is_waiting": True,
+            "action": "type",
+            "text_to_send": "",
+            "press_enter": True,
+            "confidence": 0.9,
+            "reason": "submit visible answer",
+        }, None),
+    )
+    def test_enter_only_retypes_ghost_suggestion_before_submit(self, _decide):
+        messages = []
+        monitor = self.make_monitor(logger=messages.append)
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        screen = "\u276f\u00a0continue\nauto mode on \u00b7 ← for agents"
+        monitor.rc.get_text.return_value = screen
+        monitor.rc.get_text_with_cursor.return_value = (screen, (1, 3))
+        monitor.rc.send_key.return_value = True
+        state = WindowState()
+
+        monitor._handle(
+            {"window_id": 11, "tab_id": 4},
+            state,
+            signature(screen, monitor.cfg.capture_lines),
+            screen,
+            "agent",
+        )
+
+        monitor.rc.send_text.assert_called_once_with(11, "continue\r")
+        monitor.rc.send_key.assert_not_called()
+        monitor.rc.focus_tab.assert_not_called()
+        monitor.rc.focus_window.assert_not_called()
+        self.assertIn("SENT Suggestion + Enter", messages[-1])
+        details = json.loads(messages[-1].split(" :: ", 1)[1])
+        self.assertEqual(details["action"], "Suggestion + Enter")
+        _decide.assert_not_called()
+
+    @patch(
+        "kitty_tab_monitor.monitor.decide",
+        return_value=({
+            "is_waiting": True,
+            "action": "type",
+            "text_to_send": "",
+            "press_enter": True,
+            "confidence": 0.9,
+            "reason": "submit typed answer",
+        }, None),
+    )
+    def test_enter_only_keeps_raw_carriage_return_for_real_input(self, _decide):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        screen = "\u276f\u00a0continue\nauto mode on \u00b7 ← for agents"
+        monitor.rc.get_text.return_value = screen
+        monitor.rc.get_text_with_cursor.return_value = (screen, (1, 11))
+        monitor.rc.send_text.return_value = True
+        state = WindowState()
+
+        monitor._handle(
+            {"window_id": 11, "tab_id": 4},
+            state,
+            signature(screen, monitor.cfg.capture_lines),
+            screen,
+            "agent",
+        )
+
+        monitor.rc.send_text.assert_called_once_with(11, "\r")
+        monitor.rc.send_key.assert_not_called()
+        _decide.assert_not_called()
+
+    def test_local_continuation_supports_configured_languages(self):
+        footer = "\nauto mode on \u00b7 ← for agents"
+        values = (
+            "continue",
+            "yes",
+            "继续",
+            "繼續",
+            "好的",
+            "continuar",
+            "sí",
+            "adelante",
+            "continuer",
+            "oui",
+            "fortfahren",
+            "weiter",
+            "sim",
+            "続行",
+            "はい",
+            "계속",
+            "네",
+        )
+
+        for value in values:
+            with self.subTest(value=value):
+                decision = Monitor._local_continuation_decision(
+                    f"\u276f\u00a0{value}{footer}"
+                )
+                self.assertIsNotNone(decision)
+                self.assertEqual(decision["text_to_send"], "")
+                self.assertTrue(decision["press_enter"])
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_ghost_continuation_bypasses_llm_prefilter(self, decide_mock):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        screen = (
+            "Section 2 of 6 - Data model\n"
+            "Durable records live in the database.\n\n"
+            "Good?\n"
+            "✻ Churned for 16s · done\n"
+            "5 tasks (2 done, 1 in progress, 2 open)\n"
+            "◼ Present design sections\n"
+            "❯\u00a0yes\n"
+            "auto mode on · for agents"
+        )
+        monitor.rc.get_text.return_value = screen
+        monitor.rc.get_text_with_cursor.return_value = (screen, (8, 3))
+        monitor.rc.send_key.return_value = True
+
+        monitor.tick()
+        monitor.tick()
+
+        decide_mock.assert_not_called()
+        monitor.rc.send_text.assert_called_once_with(11, "yes\r")
+        monitor.rc.send_key.assert_not_called()
+
+    @patch(
+        "kitty_tab_monitor.monitor.decide",
+        return_value=({
+            "is_waiting": True,
+            "action": "type",
+            "text_to_send": "",
+            "press_enter": True,
+            "confidence": 0.97,
+            "reason": "approve completed design",
+        }, None),
+    )
+    def test_long_ghost_suggestion_reaches_llm_with_completed_turn(
+        self, decide_mock
+    ):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        screen = (
+            "Section 6 of 6 - API and testing\n"
+            "The API, client, errors, and build slices are now specified.\n\n"
+            "Approve, and I'll write the spec.\n"
+            "✻ Worked for 19s · done\n"
+            "5 tasks (2 done, 1 in progress, 2 open)\n"
+            "◼ Present design sections\n"
+            "❯\u00a0yes, write the spec\n"
+            "auto mode on · for agents"
+        )
+        monitor.rc.get_text.return_value = screen
+        monitor.rc.get_text_with_cursor.return_value = (screen, (8, 3))
+        monitor.rc.send_key.return_value = True
+
+        monitor.tick()
+        monitor.tick()
+
+        decide_mock.assert_called_once()
+        sent_surface = decide_mock.call_args.args[2]
+        self.assertIn("Section 6 of 6", sent_surface)
+        self.assertIn("Approve, and I'll write the spec.", sent_surface)
+        self.assertIn("cursor-confirmed Claude ghost suggestion", sent_surface)
+        self.assertIn("yes, write the spec", sent_surface)
+        self.assertNotIn("5 tasks", sent_surface)
+        monitor.rc.send_text.assert_called_once_with(11, "yes, write the spec\r")
+        monitor.rc.send_key.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_long_typed_input_is_not_treated_as_ghost(self, decide_mock):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        screen = (
+            "Section 6 of 6 - API and testing\n"
+            "Approve, and I'll write the spec.\n"
+            "✻ Worked for 19s · done\n"
+            "❯\u00a0yes, write the spec\n"
+            "auto mode on · for agents"
+        )
+        monitor.rc.get_text.return_value = screen
+        monitor.rc.get_text_with_cursor.return_value = (screen, (4, 22))
+
+        monitor.tick()
+        monitor.tick()
+
+        decide_mock.assert_not_called()
+        monitor.rc.send_key.assert_not_called()
+        monitor.rc.send_text.assert_not_called()
+
+    @patch(
+        "kitty_tab_monitor.monitor.decide",
+        return_value=({
+            "is_waiting": True,
+            "action": "type",
+            "text_to_send": "",
+            "press_enter": True,
+            "confidence": 0.95,
+            "reason": "accept suggestion",
+        }, None),
+    )
+    def test_ghost_suggestion_still_passes_send_guard(self, _decide):
+        messages = []
+        monitor = Monitor(
+            make_config(send_denylist=[r"write the spec"]),
+            messages.append,
+        )
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        screen = "❯\u00a0yes, write the spec\nauto mode on · for agents"
+        monitor.rc.get_text.return_value = screen
+        monitor.rc.get_text_with_cursor.return_value = (screen, (1, 3))
+        state = WindowState()
+
+        monitor._handle(
+            {"window_id": 11, "tab_id": 4},
+            state,
+            signature(screen, monitor.cfg.capture_lines),
+            screen,
+            "agent",
+        )
+
+        monitor.rc.send_key.assert_not_called()
+        monitor.rc.send_text.assert_not_called()
+        self.assertIn("BLOCKED ghost suggestion by guard", messages[-1])
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_same_ghost_text_on_new_turn_gets_a_new_decision(self, decide_mock):
+        decide_mock.return_value = ({
+            "is_waiting": True,
+            "action": "none",
+            "text_to_send": "",
+            "press_enter": False,
+            "confidence": 0.9,
+            "reason": "record decision only",
+        }, None)
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+
+        def screen(section):
+            return (
+                f"Section {section} of 6 - Design\n"
+                f"Decision context for section {section}.\n"
+                "Good?\n"
+                "✻ Worked for 5s · done\n"
+                "❯\u00a0yes, continue\n"
+                "auto mode on · for agents"
+            )
+
+        first, second = screen(2), screen(3)
+        monitor.rc.get_text.side_effect = [first, first, second, second]
+        monitor.rc.get_text_with_cursor.side_effect = [
+            (first, (5, 3)),
+            (second, (5, 3)),
+        ]
+
+        monitor.tick()
+        monitor.tick()
+        monitor.tick()
+        monitor.tick()
+
+        self.assertEqual(decide_mock.call_count, 2)
+        self.assertIn("Section 2 of 6", decide_mock.call_args_list[0].args[2])
+        self.assertIn("Section 3 of 6", decide_mock.call_args_list[1].args[2])
+
+    def test_configured_continuation_value_is_handled_locally(self):
+        monitor = self.make_monitor()
+
+        decision = monitor._local_continuation_decision(
+            "❯ doorgaan\nauto mode on · for agents",
+            {"doorgaan"},
+        )
+
+        self.assertIsNotNone(decision)
+        self.assertEqual(decision["text_to_send"], "")
+
+    def test_null_language_extensions_are_treated_as_empty(self):
+        monitor = Monitor(
+            make_config(
+                extra_decision_patterns=None,
+                extra_password_patterns=None,
+                extra_running_patterns=None,
+                extra_continuation_values=None,
+            ),
+            lambda _message: None,
+        )
+
+        self.assertEqual(monitor.extra_decision_patterns, ())
+        self.assertEqual(monitor.extra_password_patterns, ())
+        self.assertEqual(monitor.extra_running_patterns, ())
+        self.assertEqual(monitor.extra_continuation_values, set())
+
+    def test_invalid_configured_regex_fails_at_startup(self):
+        with self.assertRaisesRegex(ValueError, "invalid extra_decision_patterns regex"):
+            Monitor(
+                make_config(extra_decision_patterns=["["]),
+                lambda _message: None,
+            )
+
+    def test_local_continuation_uses_only_newest_input_line(self):
+        screen = (
+            "\u276f continue\n"
+            "Working output\n"
+            "\u276f\n"
+            "auto mode on \u00b7 ← for agents"
+        )
+
+        self.assertIsNone(Monitor._local_continuation_decision(screen))
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_newer_shell_prompt_supersedes_old_local_continuation(
+        self, decide_mock
+    ):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        screen = (
+            "Good?\n"
+            "✻ Worked for 5s · done\n"
+            "❯\u00a0yes\n"
+            "auto mode on · for agents\n"
+            "user@host:~/Dev/project$\n"
+            "$"
+        )
+        monitor.rc.get_text.return_value = screen
+
+        monitor.tick()
+        monitor.tick()
+
+        self.assertIsNone(Monitor._local_continuation_decision(screen))
+        self.assertIsNone(
+            Monitor._pending_input_surface(screen, monitor.cfg.capture_lines)
+        )
+        decide_mock.assert_not_called()
+        monitor.rc.get_text_with_cursor.assert_not_called()
+        monitor.rc.send_key.assert_not_called()
+        monitor.rc.send_text.assert_not_called()
+
+    @patch(
+        "kitty_tab_monitor.monitor.decide",
+        return_value=({
+            "is_waiting": True,
+            "action": "type",
+            "text_to_send": "",
+            "press_enter": True,
+            "confidence": 0.9,
+            "reason": "submit selection",
+        }, None),
+    )
+    def test_enter_only_falls_back_when_cursor_capture_is_unavailable(self, _decide):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        screen = "Do you want to proceed?\n1. Yes\n2. No"
+        monitor.rc.get_text.return_value = screen
+        monitor.rc.get_text_with_cursor.side_effect = RuntimeError("unsupported")
+        monitor.rc.send_text.return_value = True
+        state = WindowState()
+
+        monitor._handle(
+            {"window_id": 11, "tab_id": 4},
+            state,
+            signature(screen, monitor.cfg.capture_lines),
+            screen,
+            "agent",
+        )
+
+        monitor.rc.send_text.assert_called_once_with(11, "\r")
+        monitor.rc.send_key.assert_not_called()
+
     @patch("kitty_tab_monitor.monitor.decide", return_value=(decision, None))
     def test_send_failure_leaves_prompt_retryable(self, _decide):
         monitor = self.make_monitor(send_ok=False)
@@ -333,6 +1208,60 @@ class MonitorActionTests(unittest.TestCase):
         self.assertEqual(monitor.rc.sent, [])
         self.assertEqual(state.last_handled_sig, "")
         self.assertIn("target changed -> not sending", messages[-1])
+
+    @patch("kitty_tab_monitor.monitor.decide", return_value=(decision, None))
+    def test_surrounding_ui_churn_does_not_block_same_menu_answer(self, _decide):
+        monitor = self.make_monitor()
+        state = WindowState()
+        menu = (
+            "Bash command\n"
+            "pgrep -fc worker; ps -o pid,etime -C curl\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "2. Yes, and don't ask again for: ps -o pid,etime -C curl\n"
+            "3. No"
+        )
+        original = "1 shell still running\nold task counter\n" + menu
+        monitor.rc.screen_text = "1 shell still running\nnew task counter\n" + menu
+
+        monitor._handle(
+            {"window_id": 11, "tab_id": 4},
+            state,
+            signature(original, monitor.cfg.capture_lines),
+            original,
+            "agent",
+        )
+
+        self.assertEqual(monitor.rc.sent, [(11, "1\r")])
+
+    @patch("kitty_tab_monitor.monitor.decide", return_value=(decision, None))
+    def test_new_running_state_blocks_answer_to_menu_left_in_scrollback(
+        self, _decide
+    ):
+        messages = []
+        monitor = self.make_monitor(logger=messages.append)
+        state = WindowState()
+        menu = (
+            "Bash command\n"
+            "pgrep -fc worker\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "2. No\n"
+            "Esc to cancel · Tab to amend"
+        )
+        monitor.rc.screen_text = menu + "\n● Running 1 shell command…\n⎿ Working…"
+
+        monitor._handle(
+            {"window_id": 11, "tab_id": 4},
+            state,
+            signature(menu, monitor.cfg.capture_lines),
+            menu,
+            "agent",
+        )
+
+        self.assertEqual(monitor.rc.sent, [])
+        self.assertEqual(state.last_handled_sig, "")
+        self.assertIn("target no longer waiting for decision", messages[-1])
 
     @patch("kitty_tab_monitor.monitor.decide")
     def test_rate_limit_defers_decision(self, decide_mock):

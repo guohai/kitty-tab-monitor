@@ -8,6 +8,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
 import stat
 import subprocess
 from functools import lru_cache
@@ -16,6 +17,8 @@ from urllib.parse import unquote, urlparse
 
 
 _REMOTE_PROGRAMS = {"autossh", "mosh", "mosh-client", "ssh"}
+_ANSI_CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_CURSOR_POSITION = re.compile(r"\x1b\[(\d+);(\d+)H")
 
 
 def _cwd_path(value) -> str:
@@ -148,6 +151,29 @@ class KittyRC:
                 f"kitty @ get-text failed for window {window_id}: {detail}"
             )
         return r.stdout.decode(errors="replace")
+
+    def get_text_with_cursor(
+        self, window_id: int, extent: str = "screen"
+    ) -> tuple[str, tuple[int, int] | None]:
+        r = self._run([
+            "get-text", "--match", f"id:{window_id}", "--extent", extent,
+            "--add-cursor",
+        ])
+        if r.returncode != 0:
+            detail = r.stderr.decode(errors="replace").strip()
+            if not detail:
+                detail = f"exit status {r.returncode}"
+            raise RuntimeError(
+                f"kitty @ get-text failed for window {window_id}: {detail}"
+            )
+
+        raw = r.stdout.decode(errors="replace")
+        cursor_matches = list(_CURSOR_POSITION.finditer(raw))
+        cursor = None
+        if cursor_matches:
+            row, column = cursor_matches[-1].groups()
+            cursor = (int(row), int(column))
+        return _ANSI_CSI.sub("", raw), cursor
 
     def send_text(self, window_id: int, text: str) -> bool:
         # --stdin sends the exact bytes, so nothing in `text` is treated as an escape.

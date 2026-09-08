@@ -8,19 +8,37 @@ import signal
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
-from .detector import _stable_tail, looks_like_decision, looks_like_password
+from .detector import (
+    _stable_tail,
+    looks_like_auto_mode_failure,
+    looks_like_decision,
+    looks_like_password,
+)
 from .kitty_rc import is_remote_session
 
 
 _RUNNING_MARKERS = [
     re.compile(r"(?i)\b\d+\s+shells?\s+(?:still\s+)?running\b"),
+    re.compile(r"(?i)\brunning\s+\d+\s+shell\s+commands?\b"),
     re.compile(r"(?i)\b(?:running|waiting)(?:\.{3}|\u2026)"),
+    re.compile(r"(?:正在运行|正在運行|运行中|運行中|正在等待|等待中)(?:\.{3}|\u2026)"),
+    re.compile(r"(?i)\b(?:ejecutando|esperando|en\s+ejecuci[oó]n)(?:\.{3}|\u2026)"),
+    re.compile(r"(?im)^\s*(?:executando|em\s+execu[çc][ãa]o)(?:\.{3}|\u2026|\s*$)"),
+    re.compile(r"(?im)^\s*(?:ex[ée]cution|traitement)\s+en\s+cours(?:\.{3}|\u2026|\s*$)"),
+    re.compile(r"(?im)^\s*(?:wird\s+ausgef[üu]hrt|l[äa]uft)(?:\.{3}|\u2026|\s*$)"),
+    re.compile(r"(?m)^\s*(?:実行中|処理中)(?:\.{3}|\u2026|\s*$)"),
+    re.compile(r"(?m)^\s*(?:실행\s*중|처리\s*중)(?:\.{3}|\u2026|\s*$)"),
     re.compile(r"(?i)\besc to interrupt\b"),
+    re.compile(r"(?:按|按下)\s*Esc\s*(?:中断|中斷)"),
+    re.compile(r"(?i)\bEsc\s+para\s+interrumpir\b"),
     re.compile(r"(?i)\bbackground (?:command|job)\b.*\b(?:running|waiting)\b"),
 ]
+
+_READY_INPUT = re.compile(r"(?m)^\s*[❯›▶→➤]\s*$")
 
 _REMOTE_LOSS_MARKERS = [
     re.compile(r"(?i)\bmosh:\s*last contact\b.*\bago\b"),
@@ -51,15 +69,36 @@ def remote_connection_unresponsive(window: dict, screen_text: str) -> bool:
     return any(pattern.search(tail) for pattern in _REMOTE_LOSS_MARKERS)
 
 
-def has_running_task(window: dict, screen_text: str) -> bool:
+def has_running_task(
+    window: dict,
+    screen_text: str,
+    decision_patterns=(),
+    password_patterns=(),
+    running_patterns=(),
+) -> bool:
     """Best-effort detection for tasks that remain active without screen output."""
-    waiting, _kind = looks_like_decision(screen_text)
-    if waiting or looks_like_password(screen_text):
+    tail = _stable_tail(screen_text, 30)
+    running_matches = [
+        match
+        for pattern in (*_RUNNING_MARKERS, *(running_patterns or ()))
+        for match in pattern.finditer(tail)
+    ]
+    if running_matches:
+        newest_running = max(running_matches, key=lambda match: match.start())
+        newer_text = tail[newest_running.end():]
+        waiting, _kind = looks_like_decision(newer_text, 30, decision_patterns)
+        if not (
+            waiting
+            or looks_like_password(newer_text, 30, password_patterns)
+            or looks_like_auto_mode_failure(newer_text, 30)
+            or _READY_INPUT.search(newer_text)
+        ):
+            return True
         return False
 
-    tail = _stable_tail(screen_text, 30)
-    if any(pattern.search(tail) for pattern in _RUNNING_MARKERS):
-        return True
+    waiting, _kind = looks_like_decision(tail, 30, decision_patterns)
+    if waiting or looks_like_password(tail, 30, password_patterns):
+        return False
 
     for process in window.get("foreground_processes") or []:
         cmdline = process.get("cmdline") or []
@@ -199,6 +238,7 @@ class KeepAwakeLease:
         clock=None,
         popen=None,
         lock=None,
+        timer_factory=None,
     ):
         self.enabled = bool(enabled) and float(lease_seconds) > 0
         self.lease_seconds = float(lease_seconds)
@@ -206,8 +246,13 @@ class KeepAwakeLease:
         self.clock = clock or time.monotonic
         self.popen = popen or subprocess.Popen
         self.lock = lock or _LeaseLock(lock_path)
+        self.timer_factory = timer_factory or threading.Timer
         self.process = None
         self.deadline = 0.0
+        self.active = False
+        self._expiry_timer = None
+        self._timer_generation = 0
+        self._state_lock = threading.RLock()
         self._unavailable_logged = False
         self._locked_logged = False
         self._next_start_at = 0.0
@@ -222,22 +267,90 @@ class KeepAwakeLease:
     def renew(self) -> None:
         if not self.enabled:
             return
-        self.deadline = self.clock() + self.lease_seconds
-        self._ensure_running()
+        with self._state_lock:
+            self._ensure_running()
+            if not self.active:
+                self.deadline = self.clock() + self.lease_seconds
+                self._arm_expiry_timer()
+
+    def set_active(self, active: bool) -> None:
+        """Hold while work is pending, then start the trailing idle lease."""
+        if not self.enabled:
+            return
+        active = bool(active)
+        with self._state_lock:
+            if active:
+                if self.active:
+                    self._ensure_running()
+                    return
+                self.active = True
+                self.deadline = 0.0
+                self._cancel_expiry_timer()
+                self._ensure_running()
+                return
+            if not self.active:
+                return
+            self.active = False
+            self.deadline = self.clock() + self.lease_seconds
+            self._ensure_running()
+            self._arm_expiry_timer()
 
     def tick(self) -> None:
         if not self.enabled:
             return
-        now = self.clock()
-        if self.deadline and now >= self.deadline:
-            self.deadline = 0.0
-            self._stop("after inactivity")
-        elif self.deadline > now:
-            self._ensure_running()
+        with self._state_lock:
+            if self.active:
+                self._ensure_running()
+                return
+            now = self.clock()
+            if self.deadline and now >= self.deadline:
+                self.deadline = 0.0
+                self._cancel_expiry_timer()
+                self._stop("after inactivity")
+            elif self.deadline > now:
+                self._ensure_running()
+                if self._expiry_timer is None:
+                    self._arm_expiry_timer()
 
     def close(self) -> None:
-        self.deadline = 0.0
-        self._stop("on shutdown")
+        with self._state_lock:
+            self.active = False
+            self.deadline = 0.0
+            self._cancel_expiry_timer()
+            self._stop("on shutdown")
+
+    def _arm_expiry_timer(self) -> None:
+        if self._expiry_timer is not None:
+            self._expiry_timer.cancel()
+        self._timer_generation += 1
+        generation = self._timer_generation
+        delay = max(0.0, self.deadline - self.clock())
+        timer = self.timer_factory(
+            delay, lambda: self._expire_from_timer(generation)
+        )
+        timer.daemon = True
+        self._expiry_timer = timer
+        timer.start()
+
+    def _cancel_expiry_timer(self) -> None:
+        self._timer_generation += 1
+        timer, self._expiry_timer = self._expiry_timer, None
+        if timer is not None:
+            timer.cancel()
+
+    def _expire_from_timer(self, generation: int) -> None:
+        with self._state_lock:
+            if generation != self._timer_generation:
+                return
+            self._expiry_timer = None
+            now = self.clock()
+            if not self.deadline:
+                return
+            if now < self.deadline:
+                self._arm_expiry_timer()
+                return
+            self.deadline = 0.0
+            self._stop("after inactivity")
 
     def _ensure_running(self) -> None:
         if not self.command:

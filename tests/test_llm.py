@@ -55,14 +55,28 @@ class PromptTests(unittest.TestCase):
         self.assertIn("external path is not unsafe by itself", system_prompt)
         self.assertIn("do not hold solely because", system_prompt)
         self.assertIn("remote SSH/mosh session", system_prompt)
-        self.assertIn('"Yes, and switch to auto mode"', system_prompt)
-        self.assertIn("Auto mode is preferred for safe commands", system_prompt)
+        self.assertIn("Do not choose any option", system_prompt)
+        self.assertIn("Treat auto-mode options as unavailable", system_prompt)
+        self.assertNotIn("Auto mode is preferred for safe commands", system_prompt)
+        self.assertNotIn("{auto_mode_policy}", system_prompt)
         self.assertIn("does not make an unsafe current command safe", system_prompt)
         self.assertIn("choose the persistent approval", system_prompt)
         self.assertIn("fall back to the one-time approval", system_prompt)
         self.assertIn("when none of those choices is safe", system_prompt)
+        self.assertIn(
+            "A prompt may be written in any language",
+            system_prompt,
+        )
+        self.assertIn("Japanese, and Korean", system_prompt)
+        self.assertIn("Apply identical safety rules regardless of language", system_prompt)
+        self.assertIn("current interactive surface", system_prompt)
+        self.assertIn("bottom-most Claude input line", system_prompt)
+        self.assertIn("ghost suggestion", system_prompt)
+        self.assertIn("cursor-confirmed Claude ghost suggestion", system_prompt)
+        self.assertIn("pager or diff view is passive content", system_prompt)
+        self.assertIn("Never dismiss or navigate it automatically", system_prompt)
         self.assertLess(
-            system_prompt.index("switch to auto mode"),
+            system_prompt.index("Do not choose any option"),
             system_prompt.index('"always allow"/"don\'t ask again"'),
         )
         self.assertLess(
@@ -75,6 +89,62 @@ class PromptTests(unittest.TestCase):
         self.assertIn("Current directory: /repo/src", user_prompt)
         self.assertIn("Session: local", user_prompt)
         self.assertIn("literal {workspace}", user_prompt)
+
+    @patch("kitty_tab_monitor.llm._post_stream")
+    def test_auto_mode_flag_enables_auto_mode_preference(self, post_stream):
+        post_stream.return_value = (json.dumps({
+            "is_waiting": False,
+            "action": "none",
+            "text_to_send": "",
+            "press_enter": False,
+            "confidence": 0.9,
+            "reason": "No prompt",
+        }), None)
+        config = SimpleNamespace(
+            openai_api_key="test-key",
+            openai_base_url="https://example.test/v1",
+            model="test-model",
+            auto_mode=True,
+            system_prompt="",
+            user_prompt_template="",
+        )
+
+        decide(config, "agent", "prompt")
+
+        request = post_stream.call_args.args[1]
+        system_prompt = request["messages"][0]["content"]
+        self.assertIn('"Yes, and switch to auto mode"', system_prompt)
+        self.assertIn("Auto mode is preferred for safe commands", system_prompt)
+        self.assertNotIn("Treat auto-mode options as unavailable", system_prompt)
+        self.assertNotIn("{auto_mode_policy}", system_prompt)
+
+    @patch("kitty_tab_monitor.llm._post_stream")
+    def test_custom_prompt_without_policy_token_gets_preference_appended(
+        self, post_stream
+    ):
+        post_stream.return_value = (json.dumps({
+            "is_waiting": False,
+            "action": "none",
+            "text_to_send": "",
+            "press_enter": False,
+            "confidence": 0.9,
+            "reason": "No prompt",
+        }), None)
+        config = SimpleNamespace(
+            openai_api_key="test-key",
+            openai_base_url="https://example.test/v1",
+            model="test-model",
+            auto_mode=False,
+            system_prompt="Custom safety policy.",
+            user_prompt_template="",
+        )
+
+        decide(config, "agent", "prompt")
+
+        request = post_stream.call_args.args[1]
+        system_prompt = request["messages"][0]["content"]
+        self.assertTrue(system_prompt.startswith("Custom safety policy."))
+        self.assertIn("Treat auto-mode options as unavailable", system_prompt)
 
     @patch("kitty_tab_monitor.llm._post_stream")
     def test_marks_remote_session_without_trusting_local_workspace(self, post_stream):

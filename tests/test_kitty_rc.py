@@ -129,6 +129,24 @@ class KittyRCTests(unittest.TestCase):
             KittyRC(socket="unix:/tmp/kitty-123").get_text(17)
 
     @patch("kitty_tab_monitor.kitty_rc.subprocess.run")
+    def test_get_text_with_cursor_strips_ansi_and_returns_position(self, run):
+        run.return_value = SimpleNamespace(
+            returncode=0,
+            stdout=b"\x1b[m\xe2\x9d\xaf\xc2\xa0continue\n\x1b[1;3H",
+            stderr=b"",
+        )
+
+        text, cursor = KittyRC(
+            socket="unix:/tmp/kitty-123"
+        ).get_text_with_cursor(17)
+
+        self.assertEqual(text, "\u276f\u00a0continue\n")
+        self.assertEqual(cursor, (1, 3))
+        command = run.call_args.args[0]
+        self.assertNotIn("--ansi", command)
+        self.assertIn("--add-cursor", command)
+
+    @patch("kitty_tab_monitor.kitty_rc.subprocess.run")
     def test_send_key_targets_exact_window(self, run):
         run.return_value = SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
 

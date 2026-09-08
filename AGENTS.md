@@ -9,9 +9,12 @@ best safe choice, and sends that choice to the exact kitty window.
 ## Decision Policy
 
 - Keep safe tasks moving automatically.
-- When a safe command offers `Yes, and switch to auto mode` or an equivalent auto-mode
-  choice, select it instead of ordinary `Yes`. Evaluate command safety first; auto mode
-  does not make an unsafe current command safe.
+- Treat prompts in any language under the same safety policy. Built-in local detection covers
+  English, Simplified Chinese, Traditional Chinese, Spanish, French, German, Portuguese,
+  Japanese, and Korean. Preserve the option key or short answer form expected by the terminal.
+- Respect the `auto_mode` preference, which defaults to false. When enabled, prefer a safe
+  choice that switches to auto mode; when disabled, ignore auto-mode choices and use the best
+  safe persistent or one-time non-auto approval. Auto mode never makes an unsafe action safe.
 - For a safe command/action, prefer "always allow" or "don't ask again" when that persistent
   permission is itself narrowly and safely scoped. This avoids repeated prompts.
 - Otherwise choose a safe one-time approval. Hold for human review only when neither the
@@ -54,7 +57,24 @@ best safe choice, and sends that choice to the exact kitty window.
   `confidence`, and a concise 2-8 word `reason`.
 - Do not ask the LLM to echo or summarize the command for logging. Context is already
   available locally, and echoing it wastes output tokens and can reduce accuracy.
+- Identify the newest input owner before heuristic and LLM evaluation. A newer shell prompt
+  supersedes old agent scrollback. For agent output, extract the latest completed turn or active
+  menu and exclude task panels, status bars, counters, and split/diff decorations.
+- Detect question punctuation and sequential choices (`A/B/C` or a repeated Unicode prefix with
+  `1/2/3`) structurally. Do not require a hardcoded natural-language name for an approach list.
+- Handle recognized short continuation answers on the newest Claude/Codex input line locally.
+  Do not send this unambiguous state to the LLM; older transcript input lines must never qualify.
+- Allow additional languages and output formats through `extra_decision_patterns`,
+  `extra_password_patterns`, `extra_running_patterns`, and `extra_continuation_values`.
+  These extensions only widen local detection; they never bypass LLM or guard safety checks.
+- Do not treat numbered prose, task summaries, diff line numbers, or status lists as choice
+  menus unless an active selector or explicit decision prompt is also visible.
+- Treat pager and diff views as passive content. Never ask the LLM to dismiss or navigate
+  them, and never send `q`, Space, Enter, or another pager key automatically.
 - Validate every model response before any text reaches kitty.
+- After the LLM decides a command/menu, remember a fingerprint of that decision surface.
+  Do not call the LLM again for the same command and choices merely because surrounding
+  transcript text, activity glyphs, clocks, counters, or status UI changed.
 
 ## Logging
 
@@ -76,22 +96,32 @@ best safe choice, and sends that choice to the exact kitty window.
   sockets owned by the current user, and require `KTM_SOCKET` when discovery is ambiguous.
 - Exclude the monitor's own kitty window and honor configured title include/exclude rules.
 - Target terminal windows by kitty window ID even when their tabs are not visible.
-- If the auto-mode safety classifier remains visibly rate-limited for 120 seconds, focus
-  that tab and send `Shift+Tab` once to return it to manual mode. Do not repeat for the
-  same visible occurrence; reset only after the error disappears.
+- For an Enter-only action, inspect kitty's cursor metadata. If visible text begins at the
+  cursor after the input prompt, treat it as a ghost suggestion and retype the exact visible
+  suggestion plus Enter through `send-text`; otherwise preserve the normal carriage-return path.
+- Treat longer cursor-confirmed ghost suggestions as LLM candidates. Pair the suggestion with
+  the completed turn that produced it; never infer ghost state from visible text alone.
+- If the auto-mode safety model or classifier remains visibly unavailable, overloaded, or
+  rate-limited for the configured interval, send `Shift+Tab` directly to that window without
+  changing focus. Do not repeat for the same visible occurrence; reset only after the error
+  disappears.
+- When a completed Claude response explicitly says the classifier blocked execution and
+  invites the user to say or type `retry`, switch that exact window from auto to manual mode.
+  Wait until a later capture confirms manual mode and an empty input prompt, then submit
+  `retry`. Do both without changing focus and without consulting the LLM.
 
 ## Keep Awake
 
-- Treat output changes in any monitored tab as activity and renew one shared 10-minute
-  system-sleep lease. A recognized foreground task or running-task screen marker also
-  counts as activity when no new output appears.
+- Hold one shared system-sleep inhibitor while any monitored tab has a confirmed running
+  task or unresolved decision. Once all tabs become idle, start one trailing 10-minute
+  lease; ordinary unchanged idle UI must not renew it.
 - Own at most one inhibitor process per user across monitor instances. Renew the lease
   deadline without restarting an already-running inhibitor.
 - On macOS use `caffeinate -i` without `-d`, so display sleep remains enabled. On Linux
   prefer `systemd-inhibit` with `gnome-session-inhibit` as fallback. On Windows use
   `SetThreadExecutionState` with system-required, not display-required.
-- Release the inhibitor after the configured inactivity timeout and on normal shutdown.
-  Platform helpers must also exit when the monitor process dies.
+- Release the inhibitor after the configured idle grace and on normal shutdown. Platform
+  helpers must also exit when the monitor process dies.
 - Do not treat a silent SSH/mosh process as activity. Suppress lease renewal for changing
   mosh disconnect counters and SSH/mosh network-error status; connected remote output still
   counts as activity, and other active monitored tabs still renew the shared lease.

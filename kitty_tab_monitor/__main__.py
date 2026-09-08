@@ -41,7 +41,22 @@ def build_parser(default_config: str) -> argparse.ArgumentParser:
         "--auto-mode-fallback-seconds",
         type=_positive_seconds,
         metavar="SECONDS",
-        help="send Shift+Tab after this long auto-mode classifier outage (default: 120)",
+        help="send Shift+Tab after this long auto-mode model/classifier outage (default: 120)",
+    )
+    auto_mode = parser.add_mutually_exclusive_group()
+    auto_mode.add_argument(
+        "--auto-mode",
+        dest="auto_mode",
+        action="store_true",
+        default=None,
+        help="prefer safe approval choices that switch the agent to auto mode",
+    )
+    auto_mode.add_argument(
+        "--no-auto-mode",
+        dest="auto_mode",
+        action="store_false",
+        default=None,
+        help="prefer safe non-auto approval choices (default)",
     )
     keep_awake = parser.add_mutually_exclusive_group()
     keep_awake.add_argument(
@@ -56,7 +71,7 @@ def build_parser(default_config: str) -> argparse.ArgumentParser:
         "--keep-awake-lease-seconds",
         type=_positive_seconds,
         metavar="SECONDS",
-        help="release the inhibitor after this much inactivity (default: config value, 600)",
+        help="idle grace after pending work clears (default: config value, 600)",
     )
     return parser
 
@@ -86,6 +101,8 @@ def main() -> None:
         cfg.dry_run = True
     if args.auto_mode_fallback_seconds is not None:
         cfg.auto_mode_fallback_seconds = args.auto_mode_fallback_seconds
+    if args.auto_mode is not None:
+        cfg.auto_mode = args.auto_mode
     if args.keep_awake is not None:
         cfg.keep_awake = args.keep_awake
     if args.keep_awake_lease_seconds is not None:

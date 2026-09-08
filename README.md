@@ -21,32 +21,56 @@ babysit them.
 2. **Pause detection** — hash the last `capture_lines`; if unchanged for `stable_polls`
    passes, the tab is considered idle (output has stopped). The tmux status line and the
    blank padding above it are excluded from stability and prompt detection.
-3. **Heuristic pre-filter** — only idle screens that *look* like a prompt reach the LLM
-   (keeps token spend down). Toggle with `require_heuristic`.
-4. **LLM decision** — the last lines, current directory, and workspace go to an
-   OpenAI-compatible endpoint, which returns JSON:
-   `{is_waiting, action, text_to_send, press_enter, confidence, reason}`.
-5. **Act** — `kitty @ send-text --match id:<window>` types the answer (+ Enter) directly
-   into the target window without changing the active OS window, kitty tab, or pane. The
-   monitor first re-reads that window and aborts if the approval screen has changed since
-   the LLM request began.
-6. **Keep awake** — activity in any monitored tab renews one shared 10-minute system-sleep
-   lease. Stable screens that show a known running task also renew it, even without output.
+3. **Interaction extraction** — the monitor first identifies which input surface currently
+   owns keystrokes. A newer shell prompt supersedes old agent scrollback. For an agent, it
+   isolates the last completed turn or active menu from transcript, task panels, status bars,
+   counters, and split/diff decorations.
+4. **Heuristic pre-filter** — only idle interaction surfaces that *look* like a prompt reach
+   the LLM (keeps token spend down). Built-in fast paths cover English, Simplified Chinese,
+   Traditional Chinese, Spanish, French, German, Portuguese, Japanese, and Korean. Question
+   punctuation and three or more sequential choices such as `A/B/C` or any repeated Unicode
+   label followed by `1/2/3` are recognized structurally across languages. A short continuation answer on the
+   newest input line is handled locally without an LLM call. A longer cursor-confirmed Claude
+   ghost suggestion is paired with the completed turn and sent to the LLM once; typed user input
+   is not. Numbered prose and status lists
+   are not treated as menus without additional decision evidence. Pager and diff views are
+   always passive and are never dismissed or navigated automatically. Toggle general filtering
+   with `require_heuristic`.
+5. **LLM decision** — only the extracted interaction surface, current directory, and
+   workspace go to an OpenAI-compatible endpoint, which returns JSON:
+   `{is_waiting, action, text_to_send, press_enter, confidence, reason}`. Once decided,
+   the same command and choice menu is not sent again because surrounding status UI changed.
+6. **Act** — `kitty @ send-text --match id:<window>` types the answer (+ Enter) directly
+   into the target window without changing the active OS window, kitty tab, or pane. For
+   Enter-only responses, cursor-aware capture detects approved Claude ghost suggestions and
+   retypes the exact suggestion with Enter through the inactive-window-safe text transport. The monitor first re-reads that window and
+   aborts if the approval screen has changed since the LLM request began.
+7. **Keep awake** — a running task or unresolved decision in any monitored tab holds one
+   shared system-sleep inhibitor. When the last active tab becomes idle, a 10-minute
+   trailing lease begins.
 
-If auto mode reports that its safety classifier is temporarily rate-limited for two
-continuous minutes, the monitor sends `Shift+Tab` once to switch that tab back to manual
-mode. It will not send the key again unless the error disappears and later returns.
+If auto mode reports that its safety model or classifier is unavailable, overloaded, or
+rate-limited for the configured interval, the monitor sends `Shift+Tab` once to switch that
+tab back to manual mode. It will not send the key again unless the error disappears and
+later returns.
+
+When Claude finishes by explicitly saying the classifier blocked execution and asks you to
+say or type `retry`, the monitor switches that tab from auto to manual mode. After a later
+screen capture confirms manual mode and an empty input line, it submits `retry` to that exact
+window without changing focus or calling the LLM.
 
 Keep-awake is disabled by default and can be enabled with `--keep-awake` or in
-`config.json`. The lease owns at most one inhibitor process, even if the screen changes
-every poll or two monitor instances are started. After all monitored tabs remain inactive
-for `keep_awake_lease_seconds`, the inhibitor exits and normal system sleep resumes.
-Stopping the monitor releases it immediately.
+`config.json`. The monitor owns at most one inhibitor process, even if the screen changes
+every poll or two monitor instances are started. Confirmed running tasks and unresolved
+decisions hold the inhibitor continuously, including while an LLM request is in flight.
+After the last active tab becomes idle, `keep_awake_lease_seconds` provides a trailing
+grace period before normal system sleep resumes. Stopping the monitor releases the
+inhibitor immediately.
 
 Silent SSH sessions do not count as running tasks. Changing mosh disconnect indicators,
 such as `Last contact ... ago`, and SSH/mosh network-error status also do not renew the
-lease. With no activity in another monitored tab, normal sleep is allowed after the lease
-expires following the last genuine remote output.
+hold. With no active work in another monitored tab, normal sleep is allowed after the idle
+grace period following the last genuine remote output.
 
 - macOS uses `caffeinate -i`; it prevents idle system sleep but still allows display sleep.
 - Linux uses `systemd-inhibit`, falling back to `gnome-session-inhibit`.
@@ -67,9 +91,10 @@ removals inside the tab's workspace and numeric-PID process cleanup are allowed.
 local Docker test-database resets are also allowed when they are part of a local test/gate
 workflow; production, remote, shared, or ambiguous database deletion still requires review.
 Workspace-local development environment loading and local environment-value inspection are
-also allowed when nothing is transmitted elsewhere. When a safe prompt offers `Yes, and
-switch to auto mode`, that choice is preferred over ordinary `Yes`; auto mode never makes
-an unsafe current command safe.
+also allowed when nothing is transmitted elsewhere. `auto_mode` controls whether a safe
+"switch to auto mode" choice is preferred. It defaults to `false`, so the model normally
+ignores auto-mode choices and selects the best safe persistent or one-time non-auto approval.
+Auto mode never makes an unsafe current command safe.
 Absolute and external paths are not rejected merely for being outside the reported workspace.
 Harmless operations such as changing directory, inspecting files, loading development
 environment files, setting shell variables, and running tests/builds are approved based on
@@ -108,7 +133,7 @@ kitty @ set-tab-title tab-monitor   # in the tab you'll run the monitor from
 Keep-awake behavior can also be overridden for one run:
 
 ```bash
-./run.sh --keep-awake --keep-awake-lease-seconds 600  # enable for 10 minutes
+./run.sh --keep-awake --keep-awake-lease-seconds 600  # 10-minute idle grace
 ./run.sh --no-keep-awake  # override an enabled environment or custom config
 ```
 
@@ -147,13 +172,14 @@ custom socket path or when more than one kitty instance is running.
 
 | key | meaning |
 |-----|---------|
-| `model` | model name your endpoint accepts (this setup uses `gpt-5.5`) |
+| `model` | model name your endpoint accepts (this setup uses `gpt-5.6-sol`) |
 | `poll_interval` | seconds between passes (default: 2) |
 | `stable_polls` | identical screens in a row before a tab counts as "paused" |
 | `capture_lines` | how many trailing lines are sent to the LLM |
 | `auto_mode_fallback_seconds` | delay before one-time `Shift+Tab` recovery (default: 120) |
+| `auto_mode` | prefer safe choices that switch the agent to auto mode (default: false) |
 | `keep_awake` | renew a system-sleep inhibitor while tabs are active (default: false) |
-| `keep_awake_lease_seconds` | inactivity timeout before releasing it (default: 600) |
+| `keep_awake_lease_seconds` | idle grace after all work and decisions clear (default: 600) |
 | `action_cooldown` | min seconds between actions on the same tab |
 | `max_actions_per_min` | global rate limit |
 | `min_confidence` | ignore LLM decisions below this |
@@ -163,11 +189,28 @@ custom socket path or when more than one kitty instance is running.
 | `send_denylist` | regexes; refuse to type matching text |
 | `window_title_include` | only watch tabs whose title matches (empty = all) |
 | `window_title_exclude` | never touch matching tabs (default: `tab-monitor`) |
+| `extra_decision_patterns` | case-insensitive multiline regexes that mark additional local decision candidates |
+| `extra_password_patterns` | case-insensitive multiline regexes for additional secret/password prompts |
+| `extra_running_patterns` | case-insensitive multiline regexes for additional visible running states |
+| `extra_continuation_values` | exact case-insensitive short answers handled locally with Enter |
 | `kitty_socket` | kitty control socket; normally inherited from `KITTY_LISTEN_ON` |
 
+The extension lists let new agent output formats or languages be added without changing
+Python code. They only widen local candidate, password, running-state, and continuation
+detection. They do not bypass response validation, the send guard, confidence thresholds,
+or the LLM's language-independent safety policy. Keep patterns anchored to the actual prompt
+or status line where possible; broad words can make ordinary transcript look interactive.
+
+The monitor deliberately does not run language identification first. Terminal captures often
+mix natural language, source code, commands, and fixed English TUI labels, while identifying a
+language does not identify intent. Structural menu/input extraction and narrow local patterns
+are cheaper and more reliable; the LLM handles semantic ambiguity only after that pre-filter.
+
 Env overrides: `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `KITTY_RC_PASSWORD`, `KTM_MODEL`,
-`KTM_SOCKET`, `KTM_AUTO_MODE_FALLBACK_SECONDS`, `KTM_KEEP_AWAKE`,
+`KTM_SOCKET`, `KTM_AUTO_MODE`, `KTM_AUTO_MODE_FALLBACK_SECONDS`, `KTM_KEEP_AWAKE`,
 `KTM_KEEP_AWAKE_LEASE_SECONDS`, `KTM_DRY_RUN`.
+
+CLI overrides are `--auto-mode` and `--no-auto-mode`.
 
 ## ⚠️ Safety
 

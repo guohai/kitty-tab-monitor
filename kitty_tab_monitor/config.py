@@ -46,13 +46,14 @@ class Config:
 
     # --- system sleep lease ---
     keep_awake: bool = False                    # opt in to preventing idle system sleep
-    keep_awake_lease_seconds: float = 600.0     # release after this much inactivity
+    keep_awake_lease_seconds: float = 600.0     # idle grace after pending work clears
 
     # --- acting ---
     action_cooldown: float = 8.0                # min seconds between actions on one tab
     max_actions_per_min: int = 6                # global rate limit
     min_confidence: float = 0.55                # ignore LLM decisions below this
     dry_run: bool = False                       # log what it *would* do, type nothing
+    auto_mode: bool = False                     # prefer choices that enable agent auto mode
 
     # --- gating / safety ---
     require_heuristic: bool = True              # only call LLM when a screen looks like a prompt
@@ -64,6 +65,10 @@ class Config:
     ])
     window_title_include: list[str] = field(default_factory=list)   # empty = all tabs
     window_title_exclude: list[str] = field(default_factory=lambda: ["tab-monitor"])
+    extra_decision_patterns: list[str] = field(default_factory=list)
+    extra_password_patterns: list[str] = field(default_factory=list)
+    extra_running_patterns: list[str] = field(default_factory=list)
+    extra_continuation_values: list[str] = field(default_factory=list)
 
     # --- plumbing ---
     kitty_socket: str = ""                      # e.g. unix:/tmp/kitty-1234; "" = inherit KITTY_LISTEN_ON
@@ -118,6 +123,10 @@ class Config:
                 )
             except ValueError:
                 pass
+        if "KTM_AUTO_MODE" in env:
+            cfg.auto_mode = str(env["KTM_AUTO_MODE"]).strip().lower() in (
+                "1", "true", "yes", "on"
+            )
         if "KTM_DRY_RUN" in env:
             cfg.dry_run = str(env["KTM_DRY_RUN"]).strip().lower() in ("1", "true", "yes", "on")
         return cfg

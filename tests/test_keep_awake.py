@@ -1,4 +1,5 @@
 import os
+import re
 import signal
 import tempfile
 import unittest
@@ -63,6 +64,24 @@ class FakeProcess:
         self.returncode = -9
 
 
+class FakeTimer:
+    def __init__(self, delay, callback):
+        self.delay = delay
+        self.callback = callback
+        self.daemon = False
+        self.started = False
+        self.cancelled = False
+
+    def start(self):
+        self.started = True
+
+    def cancel(self):
+        self.cancelled = True
+
+    def fire(self):
+        self.callback()
+
+
 class BackendTests(unittest.TestCase):
     def test_macos_uses_idle_system_assertion_without_display_assertion(self):
         backend, command = _backend_command(
@@ -116,10 +135,13 @@ class BackendTests(unittest.TestCase):
 
 
 class LeaseTests(unittest.TestCase):
-    def make_lease(self, clock=None, process=None, lock=None, messages=None):
+    def make_lease(
+        self, clock=None, process=None, lock=None, messages=None, timer_factory=None
+    ):
         process = process or FakeProcess()
         popen = Mock(return_value=process)
         messages = messages if messages is not None else []
+        timer_factory = timer_factory or Mock(return_value=Mock())
         with patch(
             "kitty_tab_monitor.keep_awake._backend_command",
             return_value=("test-inhibitor", ["inhibit"]),
@@ -131,6 +153,7 @@ class LeaseTests(unittest.TestCase):
                 clock=clock or Clock(),
                 popen=popen,
                 lock=lock or FakeLock(),
+                timer_factory=timer_factory,
             )
         return lease, popen, process
 
@@ -164,6 +187,105 @@ class LeaseTests(unittest.TestCase):
         self.assertEqual(lock.release_calls, 1)
         self.assertIsNone(lease.process)
         self.assertIn("after inactivity", messages[-1])
+
+    @unittest.skipIf(os.name == "nt", "POSIX process-group behavior")
+    @patch("kitty_tab_monitor.keep_awake.os.killpg")
+    def test_timer_expires_lease_while_monitor_loop_is_blocked(self, killpg):
+        clock = Clock()
+        lock = FakeLock()
+        messages = []
+        timers = []
+
+        def make_timer(delay, callback):
+            timer = FakeTimer(delay, callback)
+            timers.append(timer)
+            return timer
+
+        lease, _popen, process = self.make_lease(
+            clock=clock,
+            lock=lock,
+            messages=messages,
+            timer_factory=make_timer,
+        )
+        lease.renew()
+
+        self.assertEqual(len(timers), 1)
+        self.assertEqual(timers[0].delay, 10.0)
+        self.assertTrue(timers[0].daemon)
+        self.assertTrue(timers[0].started)
+        clock.now += 11
+        timers[-1].fire()
+
+        killpg.assert_called_once_with(process.pid, signal.SIGTERM)
+        self.assertEqual(lock.release_calls, 1)
+        self.assertIsNone(lease.process)
+        self.assertEqual(lease.deadline, 0.0)
+        self.assertIn("after inactivity", messages[-1])
+
+    @unittest.skipIf(os.name == "nt", "POSIX process-group behavior")
+    @patch("kitty_tab_monitor.keep_awake.os.killpg")
+    def test_stale_timer_cannot_expire_a_renewed_lease(self, killpg):
+        clock = Clock()
+        timers = []
+
+        def make_timer(delay, callback):
+            timer = FakeTimer(delay, callback)
+            timers.append(timer)
+            return timer
+
+        lease, _popen, process = self.make_lease(
+            clock=clock,
+            timer_factory=make_timer,
+        )
+        lease.renew()
+        first_timer = timers[-1]
+
+        clock.now += 5
+        lease.renew()
+        second_timer = timers[-1]
+
+        self.assertTrue(first_timer.cancelled)
+        self.assertEqual(second_timer.delay, 10.0)
+        first_timer.fire()
+        killpg.assert_not_called()
+        self.assertIs(lease.process, process)
+
+        clock.now += 11
+        second_timer.fire()
+        killpg.assert_called_once_with(process.pid, signal.SIGTERM)
+
+    @unittest.skipIf(os.name == "nt", "POSIX process-group behavior")
+    @patch("kitty_tab_monitor.keep_awake.os.killpg")
+    def test_active_work_holds_inhibitor_then_starts_idle_lease(self, killpg):
+        clock = Clock()
+        timers = []
+
+        def make_timer(delay, callback):
+            timer = FakeTimer(delay, callback)
+            timers.append(timer)
+            return timer
+
+        lease, popen, process = self.make_lease(
+            clock=clock,
+            timer_factory=make_timer,
+        )
+
+        lease.set_active(True)
+        clock.now += 1000
+        lease.tick()
+
+        popen.assert_called_once()
+        self.assertEqual(timers, [])
+        self.assertIs(lease.process, process)
+        killpg.assert_not_called()
+
+        lease.set_active(False)
+
+        self.assertEqual(len(timers), 1)
+        self.assertEqual(timers[0].delay, 10.0)
+        clock.now += 11
+        timers[0].fire()
+        killpg.assert_called_once_with(process.pid, signal.SIGTERM)
 
     def test_competing_monitor_does_not_start_an_inhibitor(self):
         messages = []
@@ -216,13 +338,103 @@ class RunningTaskTests(unittest.TestCase):
 
     def test_visible_shell_running_marker_is_active(self):
         self.assertTrue(has_running_task(self.window(), "1 shell still running"))
+        self.assertTrue(has_running_task(self.window(), "Running 1 shell command…"))
         self.assertTrue(has_running_task(self.window(), "Waiting\u2026"))
+        self.assertTrue(has_running_task(self.window(), "正在运行\u2026"))
+        self.assertTrue(has_running_task(self.window(), "正在運行\u2026"))
+        self.assertTrue(has_running_task(self.window(), "Ejecutando\u2026"))
+
+    def test_visible_running_markers_support_additional_languages(self):
+        markers = (
+            "Executando\u2026",
+            "Em execução",
+            "Exécution en cours\u2026",
+            "Traitement en cours",
+            "Wird ausgeführt\u2026",
+            "Läuft",
+            "実行中",
+            "処理中\u2026",
+            "실행 중",
+            "처리 중\u2026",
+        )
+
+        for marker in markers:
+            with self.subTest(marker=marker):
+                self.assertTrue(has_running_task(self.window(), marker))
+
+    def test_configured_running_pattern_supports_another_language(self):
+        patterns = (re.compile(r"uitvoeren\u2026", re.I),)
+
+        self.assertTrue(
+            has_running_task(
+                self.window(),
+                "Uitvoeren\u2026",
+                running_patterns=patterns,
+            )
+        )
+
+    def test_none_language_extensions_are_treated_as_empty(self):
+        self.assertFalse(
+            has_running_task(
+                self.window(["/bin/zsh"]),
+                "idle prompt",
+                decision_patterns=None,
+                password_patterns=None,
+                running_patterns=None,
+            )
+        )
 
     def test_approval_prompt_is_inactive_even_with_old_waiting_marker(self):
         screen = "Waiting\u2026\nDo you want to proceed?\n1. Yes\n2. No"
         self.assertFalse(
             has_running_task(self.window(["/usr/bin/python3", "job.py"]), screen)
         )
+
+        for action in ("❯ 继续", "❯ 繼續", "❯ Continuar"):
+            with self.subTest(action=action):
+                self.assertFalse(
+                    has_running_task(self.window(), "Waiting\u2026\n" + action)
+                )
+
+    def test_latest_running_marker_wins_over_old_rate_limit_guidance(self):
+        screen = (
+            "Error: claude-opus-5 is temporarily unavailable (rate-limited), so "
+            "auto mode cannot determine the safety of Bash right now. Wait and "
+            "continue with other tasks.\n"
+            "Bash(sleep 540; echo done-waiting)\n"
+            "Running\u2026 (8m 58s)\n"
+            "auto mode on \u00b7 esc to interrupt"
+        )
+
+        self.assertTrue(has_running_task(self.window(), screen))
+
+    def test_new_rate_limit_wins_over_old_running_marker(self):
+        screen = (
+            "Running\u2026 (8m 58s)\n"
+            "Error: claude-opus-5 is temporarily unavailable (rate-limited), so "
+            "auto mode cannot determine the safety of Agent right now."
+        )
+
+        self.assertFalse(has_running_task(self.window(), screen))
+
+    def test_new_empty_input_wins_over_old_running_marker(self):
+        screen = (
+            "Running\u2026 (8m 58s)\n"
+            "Command completed successfully.\n"
+            "❯\n"
+            "auto mode on · for agents"
+        )
+
+        self.assertFalse(has_running_task(self.window(), screen))
+
+    def test_new_interrupt_marker_wins_over_empty_input_while_running(self):
+        screen = (
+            "Running\u2026 (8m 58s)\n"
+            "❯\n"
+            "auto mode on · esc to interrupt · for agents"
+        )
+
+        self.assertTrue(has_running_task(self.window(), screen))
 
     def test_password_prompt_is_inactive(self):
         self.assertFalse(
