@@ -40,14 +40,15 @@ babysit them.
    workspace go to an OpenAI-compatible endpoint, which returns JSON:
    `{is_waiting, action, text_to_send, press_enter, confidence, reason}`. Once decided,
    the same command and choice menu is not sent again because surrounding status UI changed.
+   A failed LLM request also consumes that unchanged decision surface; a genuinely new
+   command, menu, or question remains eligible.
 6. **Act** — `kitty @ send-text --match id:<window>` types the answer (+ Enter) directly
    into the target window without changing the active OS window, kitty tab, or pane. For
    Enter-only responses, cursor-aware capture detects approved Claude ghost suggestions and
    retypes the exact suggestion with Enter through the inactive-window-safe text transport. The monitor first re-reads that window and
    aborts if the approval screen has changed since the LLM request began.
-7. **Keep awake** — a running task or unresolved decision in any monitored tab holds one
-   shared system-sleep inhibitor. When the last active tab becomes idle, a 10-minute
-   trailing lease begins.
+7. **Keep awake** — newly detected work or decisions and meaningful output in any monitored
+   tab renew one shared, finite system-sleep lease. Unchanged screens never renew it.
 
 If auto mode reports that its safety model or classifier is unavailable, overloaded, or
 rate-limited for the configured interval, the monitor sends `Shift+Tab` once to switch that
@@ -61,16 +62,17 @@ window without changing focus or calling the LLM.
 
 Keep-awake is disabled by default and can be enabled with `--keep-awake` or in
 `config.json`. The monitor owns at most one inhibitor process, even if the screen changes
-every poll or two monitor instances are started. Confirmed running tasks and unresolved
-decisions hold the inhibitor continuously, including while an LLM request is in flight.
-After the last active tab becomes idle, `keep_awake_lease_seconds` provides a trailing
-grace period before normal system sleep resumes. Stopping the monitor releases the
-inhibitor immediately.
+every poll or two monitor instances are started. A newly recognized running task, foreground
+process, decision, or approval prompt starts a `keep_awake_lease_seconds` lease. Meaningful
+new terminal output or a successful automated action renews its deadline. An unchanged task
+or decision does not renew the lease, so a stale prompt cannot prevent system sleep forever.
+After the deadline passes without activity, the inhibitor exits even when the prompt remains
+visible; later activity starts a fresh inhibitor. Stopping the monitor releases it immediately.
 
 Silent SSH sessions do not count as running tasks. Changing mosh disconnect indicators,
 such as `Last contact ... ago`, and SSH/mosh network-error status also do not renew the
-hold. With no active work in another monitored tab, normal sleep is allowed after the idle
-grace period following the last genuine remote output.
+lease. With no active work in another monitored tab, normal sleep is allowed after the idle
+lease following the last genuine remote output.
 
 - macOS uses `caffeinate -i`; it prevents idle system sleep but still allows display sleep.
 - Linux uses `systemd-inhibit`, falling back to `gnome-session-inhibit`.
@@ -133,7 +135,7 @@ kitty @ set-tab-title tab-monitor   # in the tab you'll run the monitor from
 Keep-awake behavior can also be overridden for one run:
 
 ```bash
-./run.sh --keep-awake --keep-awake-lease-seconds 600  # 10-minute idle grace
+./run.sh --keep-awake --keep-awake-lease-seconds 600  # 10 minutes since last activity
 ./run.sh --no-keep-awake  # override an enabled environment or custom config
 ```
 
@@ -178,8 +180,8 @@ custom socket path or when more than one kitty instance is running.
 | `capture_lines` | how many trailing lines are sent to the LLM |
 | `auto_mode_fallback_seconds` | delay before one-time `Shift+Tab` recovery (default: 120) |
 | `auto_mode` | prefer safe choices that switch the agent to auto mode (default: false) |
-| `keep_awake` | renew a system-sleep inhibitor while tabs are active (default: false) |
-| `keep_awake_lease_seconds` | idle grace after all work and decisions clear (default: 600) |
+| `keep_awake` | enable the shared, activity-renewed system-sleep lease (default: false) |
+| `keep_awake_lease_seconds` | seconds after the last new task, decision, output, or action before release (default: 600) |
 | `action_cooldown` | min seconds between actions on the same tab |
 | `max_actions_per_min` | global rate limit |
 | `min_confidence` | ignore LLM decisions below this |

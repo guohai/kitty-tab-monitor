@@ -118,6 +118,19 @@ class ReportedScreenRegressionTests(unittest.TestCase):
 
         self.assertTrue(has_running_task(window(), screen))
 
+    def test_background_agent_panel_after_continue_is_still_running(self):
+        screen = (
+            "Task 7 just started. These tests take a while.\n"
+            "✻ Waiting for 1 background agent to finish\n"
+            "❯ continue\n"
+            "manual mode on · ↓ to manage\n"
+            "● main\n"
+            "◯ general-purpose  Reading r2.rs and session.rs  "
+            "8h 39m · ↓ 12.4k tokens"
+        )
+
+        self.assertTrue(has_running_task(window(), screen))
+
     def test_completed_status_and_task_lists_are_passive(self):
         screens = (
             (

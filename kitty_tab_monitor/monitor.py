@@ -87,7 +87,6 @@ class Monitor:
         self.classifier_retry_recoveries = {}
         self.running_tasks = {}
         self.pending_work = {}
-        self.awake_active = False
         # If launched inside kitty, never act on our own window.
         self.self_window_id = _env_int("KITTY_WINDOW_ID")
 
@@ -107,13 +106,6 @@ class Monitor:
         if any(p.search(title) for p in self.exclude):
             return False
         return True
-
-    def _set_awake_active(self, active: bool) -> None:
-        active = bool(active)
-        if active == self.awake_active:
-            return
-        self.awake_active = active
-        self.awake.set_active(active)
 
     @staticmethod
     def _log_details(context: str, action: str, reason: str) -> str:
@@ -388,6 +380,7 @@ class Monitor:
                 self.extra_password_patterns,
                 self.extra_running_patterns,
             )
+            was_pending = self.pending_work.get(wid, False)
             self.running_tasks[wid] = running_task
             pager = looks_like_pager(text)
             waiting, _waiting_kind = looks_like_decision(
@@ -414,11 +407,11 @@ class Monitor:
                 )
             )
             self.pending_work[wid] = pending
-            if pending:
-                # Establish the hold before a potentially slow LLM request.
-                self._set_awake_active(True)
             screen_changed = bool(previous_sig) and sig != previous_sig
-            if not remote_down and screen_changed:
+            if not remote_down and (
+                screen_changed or (pending and not was_pending)
+            ):
+                # New work and meaningful output each renew one finite lease.
                 self.awake.renew()
 
             # A clearly running command cannot be waiting for a decision.
@@ -499,7 +492,6 @@ class Monitor:
         for wid in set(self.pending_work) - seen_windows:
             self.pending_work.pop(wid, None)
             self.running_tasks.pop(wid, None)
-        self._set_awake_active(any(self.pending_work.values()))
 
     def _recover_classifier_retry_offer(self, w, st, sig: str, text: str) -> bool:
         wid = w["window_id"]
@@ -678,6 +670,10 @@ class Monitor:
                 w.get("session_type", "local"),
             )
         if err:
+            # A transient provider failure must not repeatedly bill the same
+            # unchanged prompt. A genuinely new decision surface remains eligible.
+            st.last_handled_sig = sig
+            st.last_handled_decision_sig = decision_sig
             details = self._log_details(title, "error", err)
             self.log(f"[win {wid}] LLM error {details}")
             return

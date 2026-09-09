@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 
 _UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 _AUTO_MODE_POLICY_TOKEN = "{auto_mode_policy}"
+_REQUEST_TIMEOUT_SECONDS = 60.0
 _PREFER_AUTO_MODE_POLICY = (
     "If the command/action is safe and a choice says \"Yes, and switch to auto "
     "mode\" or otherwise offers auto mode, choose that auto-mode option instead "
@@ -140,6 +142,7 @@ def _headers(cfg) -> dict:
 
 def _post_stream(cfg, body: dict):
     """POST a streaming chat request; return (assembled_text, error)."""
+    deadline = time.monotonic() + _REQUEST_TIMEOUT_SECONDS
     req = urllib.request.Request(
         cfg.openai_base_url.rstrip("/") + "/chat/completions",
         data=json.dumps(body).encode(),
@@ -147,9 +150,11 @@ def _post_stream(cfg, body: dict):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with urllib.request.urlopen(req, timeout=_REQUEST_TIMEOUT_SECONDS) as resp:
             parts: list[str] = []
             for raw in resp:                       # iterate SSE lines as they arrive
+                if time.monotonic() >= deadline:
+                    return None, "request timed out after 60s"
                 line = raw.decode("utf-8", "replace").strip()
                 if not line or not line.startswith("data:"):
                     continue

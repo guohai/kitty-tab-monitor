@@ -1,7 +1,7 @@
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 from kitty_tab_monitor.detector import WindowState, signature
 from kitty_tab_monitor.monitor import Monitor
@@ -100,7 +100,7 @@ class MonitorActionTests(unittest.TestCase):
 
         self.assertEqual(
             messages[0],
-            "starting: version=0.3.0 build_date=2026-09-06 model=test-model "
+            "starting: version=0.3.1 build_date=2026-09-09 model=test-model "
             "dry_run=False auto_mode=False poll=1.0s socket=(auto-discover) "
             "auto_fallback=120s "
             "keep_awake=disabled lease=600s",
@@ -441,7 +441,7 @@ class MonitorActionTests(unittest.TestCase):
         monitor.awake.renew.assert_not_called()
 
     @patch.object(Monitor, "_handle")
-    def test_unchanged_known_running_task_starts_only_one_hold(self, _handle):
+    def test_unchanged_known_running_task_starts_only_one_lease(self, _handle):
         monitor = self.make_monitor()
         monitor.awake = Mock()
         monitor.rc = Mock()
@@ -455,11 +455,10 @@ class MonitorActionTests(unittest.TestCase):
         monitor.tick()
         monitor.tick()
 
-        monitor.awake.set_active.assert_called_once_with(True)
-        monitor.awake.renew.assert_not_called()
+        monitor.awake.renew.assert_called_once_with()
 
     @patch.object(Monitor, "_handle")
-    def test_new_running_task_starts_hold_without_screen_output(self, _handle):
+    def test_new_running_task_starts_lease_without_screen_output(self, _handle):
         monitor = self.make_monitor()
         monitor.awake = Mock()
         monitor.rc = Mock()
@@ -475,11 +474,10 @@ class MonitorActionTests(unittest.TestCase):
         monitor.tick()
         monitor.tick()
 
-        monitor.awake.set_active.assert_called_once_with(True)
-        monitor.awake.renew.assert_not_called()
+        monitor.awake.renew.assert_called_once_with()
 
     @patch.object(Monitor, "_handle")
-    def test_completed_running_task_releases_hold_to_idle_lease(self, _handle):
+    def test_completed_running_task_does_not_renew_lease(self, _handle):
         monitor = self.make_monitor()
         monitor.awake = Mock()
         monitor.rc = Mock()
@@ -492,13 +490,10 @@ class MonitorActionTests(unittest.TestCase):
         monitor.tick()
         monitor.tick()
 
-        self.assertEqual(
-            monitor.awake.set_active.call_args_list,
-            [call(True), call(False)],
-        )
+        self.assertEqual(monitor.awake.renew.call_count, 2)
 
     @patch.object(Monitor, "_handle")
-    def test_unresolved_decision_holds_inhibitor(self, _handle):
+    def test_unchanged_unresolved_decision_starts_only_one_lease(self, _handle):
         monitor = self.make_monitor()
         monitor.awake = Mock()
         monitor.rc = Mock()
@@ -514,10 +509,10 @@ class MonitorActionTests(unittest.TestCase):
         monitor.tick()
         monitor.tick()
 
-        monitor.awake.set_active.assert_called_once_with(True)
+        monitor.awake.renew.assert_called_once_with()
 
     @patch.object(Monitor, "_handle")
-    def test_closed_active_window_releases_shared_hold(self, _handle):
+    def test_closed_active_window_does_not_renew_lease(self, _handle):
         monitor = self.make_monitor()
         monitor.awake = Mock()
         monitor.rc = Mock()
@@ -527,13 +522,10 @@ class MonitorActionTests(unittest.TestCase):
         monitor.tick()
         monitor.tick()
 
-        self.assertEqual(
-            monitor.awake.set_active.call_args_list,
-            [call(True), call(False)],
-        )
+        monitor.awake.renew.assert_called_once_with()
 
     @patch.object(Monitor, "_handle")
-    def test_work_moving_between_windows_keeps_shared_hold(self, _handle):
+    def test_work_moving_between_windows_renews_shared_lease(self, _handle):
         monitor = self.make_monitor()
         monitor.awake = Mock()
         monitor.rc = Mock()
@@ -559,10 +551,7 @@ class MonitorActionTests(unittest.TestCase):
         monitor.tick()
         monitor.tick()
 
-        self.assertEqual(
-            monitor.awake.set_active.call_args_list,
-            [call(True), call(False)],
-        )
+        self.assertEqual(monitor.awake.renew.call_count, 4)
 
     @patch("kitty_tab_monitor.monitor.decide")
     def test_visible_running_task_does_not_call_llm(self, decide_mock):
@@ -662,6 +651,44 @@ class MonitorActionTests(unittest.TestCase):
         monitor.tick()
 
         decide_mock.assert_called_once()
+        monitor.rc.send_text.assert_not_called()
+        monitor.rc.send_key.assert_not_called()
+
+    @patch(
+        "kitty_tab_monitor.monitor.decide",
+        return_value=(None, "HTTP 500: temporary gateway failure"),
+    )
+    def test_llm_error_is_not_retried_until_decision_surface_changes(
+        self, decide_mock
+    ):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        menu = (
+            "Bash command\n"
+            "cargo test\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "2. No\n"
+            "Esc to cancel · Tab to amend"
+        )
+        changed_menu = menu.replace("cargo test", "cargo clippy")
+        first = "Working for 1m · ↓ 1k tokens\n" + menu
+        churn = "Working for 2m · ↓ 2k tokens\n" + menu
+        monitor.rc.get_text.side_effect = [
+            first,
+            first,
+            churn,
+            churn,
+            changed_menu,
+            changed_menu,
+        ]
+
+        for _ in range(6):
+            monitor.tick()
+
+        self.assertEqual(decide_mock.call_count, 2)
         monitor.rc.send_text.assert_not_called()
         monitor.rc.send_key.assert_not_called()
 

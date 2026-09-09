@@ -3,12 +3,50 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from kitty_tab_monitor.llm import _extract_json, _normalize_decision, decide
+from kitty_tab_monitor.llm import (
+    _extract_json,
+    _normalize_decision,
+    _post_stream,
+    decide,
+)
+
+
+class FakeResponse:
+    def __init__(self, lines):
+        self.lines = lines
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def __iter__(self):
+        return iter(self.lines)
 
 
 class ExtractJsonTests(unittest.TestCase):
     def test_extracts_fenced_json(self):
         self.assertEqual(_extract_json('```json\n{"action":"none"}\n```'), {"action": "none"})
+
+
+class PostStreamTests(unittest.TestCase):
+    @patch("kitty_tab_monitor.llm.time.monotonic", side_effect=[100.0, 120.0, 161.0])
+    @patch("kitty_tab_monitor.llm.urllib.request.urlopen")
+    def test_keepalive_stream_cannot_bypass_absolute_timeout(
+        self, urlopen, _monotonic
+    ):
+        urlopen.return_value = FakeResponse([b": keepalive\n", b": keepalive\n"])
+        config = SimpleNamespace(
+            openai_api_key="test-key",
+            openai_base_url="https://example.test/v1",
+        )
+
+        text, error = _post_stream(config, {"model": "test-model"})
+
+        self.assertIsNone(text)
+        self.assertEqual(error, "request timed out after 60s")
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 60.0)
 
 
 class PromptTests(unittest.TestCase):

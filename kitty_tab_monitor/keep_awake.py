@@ -36,6 +36,9 @@ _RUNNING_MARKERS = [
     re.compile(r"(?:按|按下)\s*Esc\s*(?:中断|中斷)"),
     re.compile(r"(?i)\bEsc\s+para\s+interrumpir\b"),
     re.compile(r"(?i)\bbackground (?:command|job)\b.*\b(?:running|waiting)\b"),
+    re.compile(
+        r"(?m)^\s*[◯○]\s+.+\s+<elapsed>\s*·\s*↓(?:\s*<tokens>)?\s*$"
+    ),
 ]
 
 _READY_INPUT = re.compile(r"(?m)^\s*[❯›▶→➤]\s*$")
@@ -249,7 +252,6 @@ class KeepAwakeLease:
         self.timer_factory = timer_factory or threading.Timer
         self.process = None
         self.deadline = 0.0
-        self.active = False
         self._expiry_timer = None
         self._timer_generation = 0
         self._state_lock = threading.RLock()
@@ -269,39 +271,13 @@ class KeepAwakeLease:
             return
         with self._state_lock:
             self._ensure_running()
-            if not self.active:
-                self.deadline = self.clock() + self.lease_seconds
-                self._arm_expiry_timer()
-
-    def set_active(self, active: bool) -> None:
-        """Hold while work is pending, then start the trailing idle lease."""
-        if not self.enabled:
-            return
-        active = bool(active)
-        with self._state_lock:
-            if active:
-                if self.active:
-                    self._ensure_running()
-                    return
-                self.active = True
-                self.deadline = 0.0
-                self._cancel_expiry_timer()
-                self._ensure_running()
-                return
-            if not self.active:
-                return
-            self.active = False
             self.deadline = self.clock() + self.lease_seconds
-            self._ensure_running()
             self._arm_expiry_timer()
 
     def tick(self) -> None:
         if not self.enabled:
             return
         with self._state_lock:
-            if self.active:
-                self._ensure_running()
-                return
             now = self.clock()
             if self.deadline and now >= self.deadline:
                 self.deadline = 0.0
@@ -314,7 +290,6 @@ class KeepAwakeLease:
 
     def close(self) -> None:
         with self._state_lock:
-            self.active = False
             self.deadline = 0.0
             self._cancel_expiry_timer()
             self._stop("on shutdown")

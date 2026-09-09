@@ -147,7 +147,11 @@ _TMUX_STATUS_LINE = re.compile(
 # Normalize only elapsed values followed by its activity separator so ordinary
 # command output containing durations still participates in stability checks.
 _CLAUDE_ACTIVITY_ELAPSED = re.compile(
-    r"(?<![\w.])(?:(?:\d+\s*h\s*)?(?:\d+\s*m\s*)?\d+\s*s)(?=\s*·)"
+    r"(?<![\w.])(?:"
+    r"\d+\s*h(?:\s*\d+\s*m)?(?:\s*\d+\s*s)?|"
+    r"\d+\s*m(?:\s*\d+\s*s)?|"
+    r"\d+\s*s"
+    r")(?=\s*·)"
 )
 _CLAUDE_ACTIVITY_TOKENS = re.compile(
     r"(?P<marker>·\s*[↓↑]\s*)\d+(?:\.\d+)?[kKmM]?\s+tokens\b"

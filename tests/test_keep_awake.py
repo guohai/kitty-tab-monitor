@@ -256,7 +256,7 @@ class LeaseTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "POSIX process-group behavior")
     @patch("kitty_tab_monitor.keep_awake.os.killpg")
-    def test_active_work_holds_inhibitor_then_starts_idle_lease(self, killpg):
+    def test_unchanged_work_cannot_hold_inhibitor_past_lease(self, killpg):
         clock = Clock()
         timers = []
 
@@ -270,17 +270,8 @@ class LeaseTests(unittest.TestCase):
             timer_factory=make_timer,
         )
 
-        lease.set_active(True)
-        clock.now += 1000
-        lease.tick()
-
+        lease.renew()
         popen.assert_called_once()
-        self.assertEqual(timers, [])
-        self.assertIs(lease.process, process)
-        killpg.assert_not_called()
-
-        lease.set_active(False)
-
         self.assertEqual(len(timers), 1)
         self.assertEqual(timers[0].delay, 10.0)
         clock.now += 11
@@ -343,6 +334,17 @@ class RunningTaskTests(unittest.TestCase):
         self.assertTrue(has_running_task(self.window(), "正在运行\u2026"))
         self.assertTrue(has_running_task(self.window(), "正在運行\u2026"))
         self.assertTrue(has_running_task(self.window(), "Ejecutando\u2026"))
+
+    def test_background_agent_status_row_is_active(self):
+        screen = (
+            "Task 7 is now running.\n"
+            "❯ continue\n"
+            "manual mode on · ↓ to manage\n"
+            "● main\n"
+            "◯ general-purpose  Reading r2.rs and session.rs  2m 4s · ↓ 1.2k tokens"
+        )
+
+        self.assertTrue(has_running_task(self.window(), screen))
 
     def test_visible_running_markers_support_additional_languages(self):
         markers = (
