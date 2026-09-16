@@ -64,6 +64,19 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("bottom-most Claude input line", config.system_prompt)
         self.assertIn("ghost suggestion", config.system_prompt)
         self.assertIn("cursor-confirmed Claude ghost suggestion", config.system_prompt)
+        self.assertIn("command begins above captured screen", config.system_prompt)
+        self.assertIn("Never claim the full command is visible", config.system_prompt)
+        self.assertIn("ordinary test artifacts under an OS temporary directory", config.system_prompt)
+        self.assertIn("relative paths after `cd`", config.system_prompt)
+        self.assertIn("`adb pull`", config.system_prompt)
+        self.assertIn("does not upload data or mutate the device", config.system_prompt)
+        self.assertIn("Any narrowly matched name-based kill", config.system_prompt)
+        self.assertIn("`pkill -f adbproxy.py`", config.system_prompt)
+        self.assertIn("only an example, not an allowlisted name", config.system_prompt)
+        self.assertIn("cleanup of matching temporary artifacts", config.system_prompt)
+        self.assertIn("Generic runtime names such as", config.system_prompt)
+        self.assertIn("Restarting a user-scoped service", config.system_prompt)
+        self.assertIn("system-wide service restart", config.system_prompt)
 
 
 if __name__ == "__main__":

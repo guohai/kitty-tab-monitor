@@ -24,7 +24,17 @@ babysit them.
 3. **Interaction extraction** — the monitor first identifies which input surface currently
    owns keystrokes. A newer shell prompt supersedes old agent scrollback. For an agent, it
    isolates the last completed turn or active menu from transcript, task panels, status bars,
-   counters, and split/diff decorations.
+   counters, and split/diff decorations. If an active command-approval menu has scrolled its
+   command body just above the viewport, the monitor reads only bounded trailing scrollback
+   locally and requires an adjacent command block before including it in the LLM request. If
+   the agent's alternate-screen UI has discarded the beginning even from kitty's full extent,
+   the monitor sends the adjacent visible command tail, action description, and menu with
+   explicit truncation metadata; the LLM may approve only when that remaining context clearly
+   establishes a safe workspace or test action.
+   Claude `Bash command`/`Monitor`, Codex `Shell command`, and unfamiliar short tool titles
+   with a complete pipe-prefixed body use the same structural validation. Codex approval
+   screens that repeat the authoritative command after `Reason:` with a `$` prefix take
+   precedence over an earlier `Running` preview.
 4. **Heuristic pre-filter** — only idle interaction surfaces that *look* like a prompt reach
    the LLM (keeps token spend down). Built-in fast paths cover English, Simplified Chinese,
    Traditional Chinese, Spanish, French, German, Portuguese, Japanese, and Korean. Question
@@ -60,6 +70,15 @@ say or type `retry`, the monitor switches that tab from auto to manual mode. Aft
 screen capture confirms manual mode and an empty input line, it submits `retry` to that exact
 window without changing focus or calling the LLM.
 
+When any supported terminal agent reports a retryable model/account-capacity failure, the
+monitor handles it locally without asking the LLM. It waits 5 minutes before the first
+`retry`, then waits 10 minutes after a repeated failure, then 30 minutes before the third and
+final retry. When keep-awake is enabled, the shared inhibitor stays active throughout this
+bounded sequence. If the third retry returns another matching failure, no further retries are
+sent and the retry hold is released; activity from unrelated tabs still keeps its normal lease.
+Permanent failures such as invalid model IDs, authentication errors, and `404 model_not_found`
+are never retried automatically.
+
 Keep-awake is disabled by default and can be enabled with `--keep-awake` or in
 `config.json`. The monitor owns at most one inhibitor process, even if the screen changes
 every poll or two monitor instances are started. A newly recognized running task, foreground
@@ -68,6 +87,8 @@ new terminal output or a successful automated action renews its deadline. An unc
 or decision does not renew the lease, so a stale prompt cannot prevent system sleep forever.
 After the deadline passes without activity, the inhibitor exits even when the prompt remains
 visible; later activity starts a fresh inhibitor. Stopping the monitor releases it immediately.
+A bounded transient-model retry sequence temporarily suspends expiry until it succeeds or
+exhausts its three attempts.
 
 Silent SSH sessions do not count as running tasks. Changing mosh disconnect indicators,
 such as `Last contact ... ago`, and SSH/mosh network-error status also do not renew the
@@ -83,7 +104,9 @@ Window-specific log entries end with JSON containing the exact visible command/c
 the model's chosen action and short rationale, for example
 `{"context":"kill 3083188 3083199","action":"1 + Enter","reason":"safe high-PID cleanup"}`.
 Context is extracted locally from the screen rather than echoed by the model, saving output
-tokens and preserving the original command. Each process startup also logs the package
+tokens and preserving the original command. Off-screen command recovery sends only the latest
+validated approval block, or an explicitly marked adjacent visible tail when the agent UI has
+discarded the beginning, never surrounding scrollback. Each process startup also logs the package
 `version` and `build_date` so the running code can be identified from the log.
 Console entries have a blank line between them for easier review; the file remains compact
 with exactly one newline per entry.
@@ -104,8 +127,12 @@ their effects. For SSH/mosh tabs, the remote workspace is inferred from visible 
 rather than compared with kitty's local launcher directory.
 Writes under `~/.claude/jobs/*/tmp/*` count as safe test/job artifacts, and an "always allow"
 choice scoped to the exact job `tmp` directory is preferred. Broader `~/.claude` access is
-not allowed persistently. A `kill` whose targets are all PID 1000 or above is safe;
-small-PID and name-based kills require review. For safe commands, the model prefers a safely
+not allowed persistently. Ordinary test artifacts may be created, modified, or cleaned up in
+OS temporary directories. A `kill` whose targets are all PID 1000 or above is safe. Any narrowly
+matched name kill is also safe for a development/test process launched by the agent in the
+current task; this is provenance-based and does not use a filename allowlist. Broad patterns,
+generic runtimes, system daemons, and unproven name kills require review. For safe commands,
+the model prefers a safely
 scoped "always allow" or "don't ask again" choice so subsequent work continues without the
 same prompt. It falls back to one-time approval when persistent permission is unavailable,
 broad, or ambiguous. Approval labels such as `Parse error`, `Contains simple_expansion`, and
@@ -221,8 +248,9 @@ This types into live shells **without confirmation** and will auto-answer prompt
 That is powerful and risky. Mitigations built in, all configurable:
 
 - The LLM is instructed to proceed with safe and workspace-local actions. Narrow exceptions
-  cover local Docker test cleanup and exact Claude job `tmp` artifacts; other out-of-workspace
-  file changes/removals and system reboot/shutdown actions require human review.
+  cover local Docker test cleanup, exact Claude job `tmp` artifacts, and creating or modifying
+  ordinary files in OS temporary directories. Other out-of-workspace file changes/removals
+  and system reboot/shutdown actions require human review.
 - `send_denylist` blocks typing dangerous strings regardless of the LLM.
 - Control characters and embedded newlines are rejected before text reaches kitty.
 - Failed or empty kitty screen reads are logged and retried without discarding the last valid

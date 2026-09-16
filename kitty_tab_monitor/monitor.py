@@ -13,11 +13,14 @@ from .detector import (
     _tail,
     decision_signature,
     interaction_surface,
+    _structural_command_header,
+    _structural_command_tail,
     looks_like_auto_mode_failure,
     looks_like_classifier_retry_offer,
     looks_like_decision,
     looks_like_pager,
     looks_like_password,
+    looks_like_transient_agent_model_failure,
     signature,
 )
 from .kitty_rc import KittyRC, iter_windows
@@ -46,6 +49,28 @@ _CLAUDE_MODE_FOOTER = re.compile(
 )
 _AUTO_MODE_ON = re.compile(r"(?im)\bauto mode on\b")
 _MANUAL_MODE_ON = re.compile(r"(?im)\bmanual mode on\b")
+_TRANSIENT_MODEL_RETRY_DELAYS = (5 * 60.0, 10 * 60.0, 30 * 60.0)
+_COMMAND_BODY_LINE = re.compile(r"^\s*│\s?(?P<body>.*)$", re.M)
+_CODEX_COMMAND_LINE = re.compile(r"^\s*\$\s+(?P<body>\S.*)$")
+_APPROVAL_FIRST_OPTION = re.compile(r"^\s*[❯›▶→➤>]\s*1[.)]?\s+", re.I)
+_COMMAND_HEADER_LINE = re.compile(
+    r"^\s*(?:(?:Bash|Shell) command|Monitor)\b", re.I
+)
+_COMMAND_APPROVAL_QUESTION = re.compile(
+    r"\b(?:do you want to proceed\?|"
+    r"would you like to run the following command\?)",
+    re.I,
+)
+_COMMAND_APPROVAL_MENU = re.compile(
+    r"(?is)\b(?:do you want to proceed\?|"
+    r"would you like to run the following command\?).{0,1500}?"
+    r"(?:^|\n)\s*[❯›▶→➤>]\s*1[.)]?\s+"
+)
+_AGENT_OUTPUT_MARKER = re.compile(r"^\s*[●⏺✻⎿❯›]")
+_SCROLLBACK_RECOVERY_LINES = 240
+_TRUNCATED_COMMAND_METADATA = (
+    "[Controller metadata: command begins above captured screen; visible tail follows]"
+)
 
 
 def _env_int(name: str):
@@ -85,6 +110,8 @@ class Monitor:
         )
         self.auto_mode_failures = {}
         self.classifier_retry_recoveries = {}
+        self.transient_model_retries = {}
+        self.transient_model_retry_hold = False
         self.running_tasks = {}
         self.pending_work = {}
         # If launched inside kitty, never act on our own window.
@@ -107,6 +134,16 @@ class Monitor:
             return False
         return True
 
+    def _sync_transient_model_retry_hold(self) -> None:
+        active = any(
+            not state.get("exhausted", False)
+            for state in self.transient_model_retries.values()
+        )
+        if active == self.transient_model_retry_hold:
+            return
+        self.transient_model_retry_hold = active
+        self.awake.set_hold(active)
+
     @staticmethod
     def _log_details(context: str, action: str, reason: str) -> str:
         context = " ".join(str(context).split()) or "terminal decision"
@@ -121,16 +158,43 @@ class Monitor:
     def _screen_context(text: str) -> str:
         """Extract the exact command block used by agent approval prompts."""
         lines = text.splitlines()
+        codex_starts = [
+            (index, match)
+            for index, line in enumerate(lines)
+            if (match := _CODEX_COMMAND_LINE.match(line))
+        ]
+        if codex_starts:
+            start, match = codex_starts[-1]
+            command_lines = [match.group("body").strip()]
+            for line in lines[start + 1:]:
+                stripped = line.strip()
+                if not stripped or _AGENT_OUTPUT_MARKER.match(line):
+                    break
+                if _COMMAND_APPROVAL_QUESTION.search(line):
+                    break
+                command_lines.append(stripped)
+            return " ".join(command_lines)
+
         start = next(
             (
                 i + 1
                 for i, line in enumerate(lines)
-                if re.match(r"^\s*(?:Bash|Shell) command\b", line, re.I)
+                if _COMMAND_HEADER_LINE.match(line)
             ),
             None,
         )
         if start is None:
-            return " ".join(text.split()) or "terminal decision"
+            start = 0
+
+        command_lines = []
+        for line in lines[start:]:
+            match = _COMMAND_BODY_LINE.match(line)
+            if match:
+                command_lines.append(match.group("body").strip())
+            elif command_lines:
+                break
+        if command_lines:
+            return " ".join(line for line in command_lines if line)
 
         end = next(
             (
@@ -141,6 +205,15 @@ class Monitor:
             None,
         )
         if end is None:
+            end = next(
+                (
+                    i
+                    for i in range(start, len(lines))
+                    if _COMMAND_APPROVAL_QUESTION.search(lines[i])
+                ),
+                None,
+            )
+        if end is None:
             return " ".join(text.split()) or "terminal decision"
 
         command_lines = []
@@ -149,6 +222,136 @@ class Monitor:
             if line.strip():
                 command_lines.append(line.strip())
         return " ".join(command_lines) or " ".join(text.split()) or "terminal decision"
+
+    def _decision_surface_with_scrollback(
+        self, wid: int, visible_text: str
+    ) -> tuple[str, bool]:
+        """Recover an off-screen command body for the current approval menu."""
+        visible_surface = interaction_surface(visible_text, self.cfg.capture_lines)
+        body_visible = self._command_approval_has_body(visible_surface)
+        if body_visible or not _COMMAND_APPROVAL_MENU.search(visible_surface):
+            return visible_surface, False
+        menu_only = self._active_approval_menu(visible_surface)
+
+        try:
+            scrollback = self.rc.get_text(wid, extent="all")
+        except Exception as e:  # noqa: BLE001 - missing context stays human-reviewed
+            self.log(f"[win {wid}] scrollback read error -> visible menu only: {e}")
+            return menu_only, False
+
+        bounded = "\n".join(
+            scrollback.splitlines()[-_SCROLLBACK_RECOVERY_LINES:]
+        )
+        recovered = interaction_surface(bounded, _SCROLLBACK_RECOVERY_LINES)
+        if not _COMMAND_APPROVAL_MENU.search(recovered):
+            return menu_only, False
+        if self._command_approval_has_body(recovered):
+            return recovered, True
+        if self._command_approval_has_visible_tail(recovered):
+            return f"{_TRUNCATED_COMMAND_METADATA}\n{recovered}", True
+        return menu_only, False
+
+    @staticmethod
+    def _active_approval_menu(surface: str) -> str:
+        lines = surface.splitlines()
+        questions = [
+            index
+            for index, line in enumerate(lines)
+            if _COMMAND_APPROVAL_QUESTION.search(line)
+        ]
+        return "\n".join(lines[questions[-1]:]) if questions else surface
+
+    @staticmethod
+    def _command_approval_has_body(surface: str) -> bool:
+        """Require a nearby command block, not an unrelated older transcript block."""
+        lines = surface.splitlines()
+        questions = [
+            index
+            for index, line in enumerate(lines)
+            if _COMMAND_APPROVAL_QUESTION.search(line)
+        ]
+        if not questions:
+            return False
+        question = questions[-1]
+        codex_commands = [
+            index
+            for index, line in enumerate(lines[question + 1:], question + 1)
+            if _CODEX_COMMAND_LINE.match(line)
+        ]
+        if codex_commands:
+            command = codex_commands[-1]
+            options = [
+                index
+                for index, line in enumerate(lines[command + 1:], command + 1)
+                if _APPROVAL_FIRST_OPTION.match(line)
+            ]
+            if not options:
+                return False
+            return not any(
+                _AGENT_OUTPUT_MARKER.match(line)
+                for line in lines[command:options[0]]
+            )
+        approvals = [
+            index
+            for index, line in enumerate(lines[:question])
+            if not _COMMAND_BODY_LINE.match(line)
+            and re.search(r"\bthis command requires approval\b", line, re.I)
+        ]
+        approval = approvals[-1] if approvals else question
+        header = _structural_command_header(lines, approval)
+        if header is None:
+            headers = [
+                index
+                for index, line in enumerate(lines[:approval])
+                if _COMMAND_HEADER_LINE.match(line)
+            ]
+            if not headers:
+                return False
+            header = headers[-1]
+            plain_body = [
+                line
+                for line in lines[header + 1:approval]
+                if line.strip()
+            ]
+            return bool(plain_body) and len(plain_body) <= 12 and not any(
+                _AGENT_OUTPUT_MARKER.match(line) for line in plain_body
+            )
+        body_lines = [
+            index
+            for index in range(header + 1, approval)
+            if _COMMAND_BODY_LINE.match(lines[index])
+        ]
+        if not body_lines:
+            return False
+        gap = [
+            line
+            for line in lines[body_lines[-1] + 1:approval]
+            if line.strip()
+        ]
+        return len(gap) <= 6 and not any(
+            _AGENT_OUTPUT_MARKER.match(line) for line in gap
+        )
+
+    @staticmethod
+    def _command_approval_has_visible_tail(surface: str) -> bool:
+        """Validate a command tail adjacent to the active approval menu."""
+        lines = surface.splitlines()
+        questions = [
+            index
+            for index, line in enumerate(lines)
+            if _COMMAND_APPROVAL_QUESTION.search(line)
+        ]
+        if not questions:
+            return False
+        question = questions[-1]
+        tail = _structural_command_tail(lines, question)
+        if tail is None:
+            return False
+        first, _last = tail
+        return not any(
+            _AGENT_OUTPUT_MARKER.match(line)
+            for line in lines[first:question]
+        )
 
     @staticmethod
     def _decision_action(decision) -> str:
@@ -380,6 +583,19 @@ class Monitor:
                 self.extra_password_patterns,
                 self.extra_running_patterns,
             )
+            paused = self.tracker.is_paused(st)
+            transient_model_failure = looks_like_transient_agent_model_failure(
+                text, self.cfg.capture_lines
+            )
+            retry_owned = self._recover_transient_model_failure(
+                w,
+                st,
+                sig,
+                text,
+                running_task=running_task,
+                paused=paused,
+                remote_down=remote_down,
+            )
             was_pending = self.pending_work.get(wid, False)
             self.running_tasks[wid] = running_task
             pager = looks_like_pager(text)
@@ -388,31 +604,41 @@ class Monitor:
                 self.cfg.capture_lines,
                 self.extra_decision_patterns,
             )
+            retry_state = self.transient_model_retries.get(wid)
+            retry_exhausted = bool(
+                retry_state and retry_state.get("exhausted", False)
+            )
+            ordinary_interaction_pending = (
+                waiting
+                or looks_like_password(
+                    text,
+                    self.cfg.capture_lines,
+                    self.extra_password_patterns,
+                )
+                or looks_like_auto_mode_failure(text)
+                or looks_like_classifier_retry_offer(
+                    text, self.cfg.capture_lines
+                )
+            )
+            if transient_model_failure:
+                ordinary_interaction_pending = not retry_exhausted
             pending = not remote_down and (
                 running_task
                 or (
                     not pager
-                    and (
-                        waiting
-                        or looks_like_password(
-                            text,
-                            self.cfg.capture_lines,
-                            self.extra_password_patterns,
-                        )
-                        or looks_like_auto_mode_failure(text)
-                        or looks_like_classifier_retry_offer(
-                            text, self.cfg.capture_lines
-                        )
-                    )
+                    and ordinary_interaction_pending
                 )
             )
             self.pending_work[wid] = pending
             screen_changed = bool(previous_sig) and sig != previous_sig
-            if not remote_down and (
+            if not retry_owned and not remote_down and (
                 screen_changed or (pending and not was_pending)
             ):
                 # New work and meaningful output each renew one finite lease.
                 self.awake.renew()
+
+            if retry_owned:
+                continue
 
             # A clearly running command cannot be waiting for a decision.
             if running_task:
@@ -421,14 +647,14 @@ class Monitor:
             if pager:
                 continue
 
-            if (self.tracker.is_paused(st) and
+            if (paused and
                     self._recover_classifier_retry_offer(w, st, sig, text)):
                 continue
 
             if self._recover_from_auto_mode_failure(w, text):
                 continue
 
-            if not self.tracker.is_paused(st):
+            if not paused:
                 continue
             if sig == st.last_handled_sig:
                 continue  # already dealt with this exact screen
@@ -446,11 +672,13 @@ class Monitor:
                 and pending_surface
                 and self._cursor_confirms_suggestion(wid, text, sig)
             )
-            decision_surface = (
-                pending_surface
-                if pending_surface and (local_decision is not None or ghost_suggestion)
-                else interaction_surface(text, self.cfg.capture_lines)
-            )
+            scrollback_recovered = False
+            if pending_surface and (local_decision is not None or ghost_suggestion):
+                decision_surface = pending_surface
+            else:
+                decision_surface, scrollback_recovered = (
+                    self._decision_surface_with_scrollback(wid, text)
+                )
             decision_sig = hashlib.sha1(decision_surface.encode()).hexdigest()
             if (st.last_handled_decision_sig and
                     decision_sig == st.last_handled_decision_sig):
@@ -486,12 +714,161 @@ class Monitor:
                 title,
                 decision_surface=decision_surface,
                 decision_sig=decision_sig,
-                strict_target=ghost_suggestion,
+                strict_target=ghost_suggestion or scrollback_recovered,
             )
 
         for wid in set(self.pending_work) - seen_windows:
             self.pending_work.pop(wid, None)
             self.running_tasks.pop(wid, None)
+            self.transient_model_retries.pop(wid, None)
+        self._sync_transient_model_retry_hold()
+
+    def _recover_transient_model_failure(
+        self,
+        w,
+        st,
+        sig: str,
+        text: str,
+        *,
+        running_task: bool,
+        paused: bool,
+        remote_down: bool,
+    ) -> bool:
+        """Retry transient agent model failures on a bounded local schedule."""
+        wid, tab_id = w["window_id"], w["tab_id"]
+        failure = looks_like_transient_agent_model_failure(
+            text, self.cfg.capture_lines
+        )
+        state = self.transient_model_retries.get(wid)
+
+        if remote_down:
+            if state is not None:
+                self.transient_model_retries.pop(wid, None)
+                self._sync_transient_model_retry_hold()
+            return False
+
+        if state is None:
+            if not failure:
+                return False
+            if not paused:
+                return True
+            now = time.monotonic()
+            state = {
+                "attempts": 0,
+                "next_retry_at": now + _TRANSIENT_MODEL_RETRY_DELAYS[0],
+                "error_sig": sig,
+                "awaiting_result": False,
+                "saw_change": False,
+                "exhausted": False,
+            }
+            self.transient_model_retries[wid] = state
+            self._sync_transient_model_retry_hold()
+            details = self._log_details(
+                _tail(interaction_surface(text, self.cfg.capture_lines), 8),
+                "none",
+                "transient model failure; retry in 5m",
+            )
+            self.log(f"[win {wid}] retry scheduled :: {details}")
+            return True
+
+        if state.get("exhausted", False):
+            if failure:
+                return True
+            self.transient_model_retries.pop(wid, None)
+            self._sync_transient_model_retry_hold()
+            return False
+
+        if not failure:
+            if running_task or not paused:
+                state["saw_change"] = True
+                return True
+            self.transient_model_retries.pop(wid, None)
+            self._sync_transient_model_retry_hold()
+            return False
+
+        if not paused:
+            return True
+
+        now = time.monotonic()
+        if state["awaiting_result"]:
+            same_occurrence = sig == state["error_sig"] and not state["saw_change"]
+            if same_occurrence:
+                return True
+            if state["attempts"] >= len(_TRANSIENT_MODEL_RETRY_DELAYS):
+                state["exhausted"] = True
+                self.pending_work[wid] = False
+                self._sync_transient_model_retry_hold()
+                details = self._log_details(
+                    _tail(interaction_surface(text, self.cfg.capture_lines), 8),
+                    "none",
+                    "transient model failure persisted after 3 retries",
+                )
+                self.log(
+                    f"[win {wid}] retries exhausted (tab {tab_id}) :: {details}"
+                )
+                return True
+
+            delay = _TRANSIENT_MODEL_RETRY_DELAYS[state["attempts"]]
+            state.update({
+                "next_retry_at": now + delay,
+                "error_sig": sig,
+                "awaiting_result": False,
+                "saw_change": False,
+            })
+            details = self._log_details(
+                _tail(interaction_surface(text, self.cfg.capture_lines), 8),
+                "none",
+                f"transient model failure; retry in {delay / 60:g}m",
+            )
+            self.log(f"[win {wid}] retry scheduled :: {details}")
+            return True
+
+        if now < state["next_retry_at"]:
+            return True
+        if not self._latest_input_is_empty(text):
+            self.transient_model_retries.pop(wid, None)
+            self._sync_transient_model_retry_hold()
+            return False
+        if not self.guard.rate_ok():
+            return True
+        allowed, _why = self.guard.send_allowed("retry")
+        if not allowed:
+            return True
+
+        attempt = state["attempts"] + 1
+        details = self._log_details(
+            _tail(interaction_surface(text, self.cfg.capture_lines), 8),
+            "retry + Enter",
+            f"transient model failure retry {attempt}/3",
+        )
+        if self.cfg.dry_run:
+            ok = True
+            self.log(
+                f"[win {wid}] DRY-RUN: would send 'retry\\r' without changing "
+                f"focus :: {details}"
+            )
+        else:
+            if not self._target_still_matches(wid, sig):
+                return True
+            ok = self.rc.send_text(wid, "retry\r")
+            self.log(
+                f"[win {wid}] {'SENT' if ok else 'SEND FAILED'} 'retry\\r' "
+                f"(focus_changed=False) :: {details}"
+            )
+        if ok:
+            state.update({
+                "attempts": attempt,
+                "next_retry_at": 0.0,
+                "error_sig": sig,
+                "awaiting_result": True,
+                "saw_change": False,
+            })
+            st.last_action_ts = now
+            if not self.cfg.dry_run:
+                self.guard.record_action()
+        else:
+            state["next_retry_at"] = now + 60.0
+        return True
 
     def _recover_classifier_retry_offer(self, w, st, sig: str, text: str) -> bool:
         wid = w["window_id"]

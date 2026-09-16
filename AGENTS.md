@@ -40,11 +40,20 @@ best safe choice, and sends that choice to the exact kitty window.
 - Writes under `~/.claude/jobs/*/tmp/*` are safe test/job artifacts. Prefer persistent
   permission only when it is scoped to the exact matching job `tmp` directory. Broader
   access to `~/.claude` is unsafe; fall back to a safe one-time approval when available.
-- Apart from that exact Claude job artifact exception, hold for human review before
-  modifying or removing files outside the workspace. Resolve relative paths from the tab's
-  current directory; ambiguous paths require review.
+- Creating, modifying, or cleaning up ordinary test artifacts under an OS temporary directory
+  such as `/tmp` or `$TMPDIR` is safe, including relative paths after `cd` into that directory.
+  This covers device screenshots, `adb pull`, generated fixtures, and image derivatives when
+  the command does not upload data or mutate the device.
+- Apart from the exact Claude job artifact and temporary-artifact exceptions, hold for
+  human review before modifying or removing files outside the workspace. Resolve relative
+  paths from the tab's current directory; ambiguous paths require review.
 - A `kill` command is safe when every target is a numeric PID greater than or equal to
-  1000. PID 1, any PID below 1000, name-based kills, and system-wide kills require review.
+  1000. Any narrowly matched name-based kill is also safe when the process was launched by
+  the agent for development or testing in the current task. Infer that provenance from visible
+  agent narration, adjacent test commands, a specific helper name/path, or cleanup of matching
+  temporary artifacts. This rule is generic; `pkill -f adbproxy.py` is only an example, not an
+  allowlisted name. Generic runtime names, broad patterns, system daemons, PID 1, any PID below
+  1000, and system-wide kills require review.
 - Hold for human review before rebooting, restarting, or shutting down the host system, or
   before other system-wide destructive operations such as formatting a disk.
 - Never answer password, passphrase, PIN, OTP, token, or other secret-entry prompts.
@@ -60,6 +69,18 @@ best safe choice, and sends that choice to the exact kitty window.
 - Identify the newest input owner before heuristic and LLM evaluation. A newer shell prompt
   supersedes old agent scrollback. For agent output, extract the latest completed turn or active
   menu and exclude task panels, status bars, counters, and split/diff decorations.
+- If the visible active command-approval menu omits its command body, inspect only bounded
+  trailing scrollback locally. Recover the latest adjacent `Bash command`, `Shell command`, or
+  `Monitor` block. For other agents, accept a short tool title structurally only when a complete
+  pipe-prefixed body is adjacent to the active menu. Never attach an older command across
+  intervening agent output, and never send other scrollback. If the agent's alternate-screen UI
+  has discarded the command beginning from kitty's full extent, retain the adjacent visible
+  pipe-prefixed tail, action description, gate explanation, and menu with explicit truncation
+  metadata. Approve from this incomplete surface only when it clearly establishes a safe
+  workspace or test action; otherwise hold for human review.
+- For Codex approval screens that repeat the authoritative command after the decision question
+  with a `$` prefix, prefer that complete command block over an earlier `Running` preview. Keep
+  its environment, reason, wrapped command continuation, and choices in the LLM surface.
 - Detect question punctuation and sequential choices (`A/B/C` or a repeated Unicode prefix with
   `1/2/3`) structurally. Do not require a hardcoded natural-language name for an approach list.
 - Handle recognized short continuation answers on the newest Claude/Codex input line locally.
@@ -79,7 +100,8 @@ best safe choice, and sends that choice to the exact kitty window.
 ## Logging
 
 - Extract command context locally from the captured screen. For agent command prompts,
-  use the block between `Bash command`/`Shell command` and `Run shell command`.
+  use the pipe-prefixed body under the latest `Bash command`, `Shell command`, or `Monitor`
+  header, or the block ending at `Run shell command` in the older layout.
 - End each window-specific decision log with valid single-line JSON containing `context`,
   `action`, and `reason`.
 - Preserve the full visible command, including paths, arguments, and identifiers. Do not
@@ -109,6 +131,10 @@ best safe choice, and sends that choice to the exact kitty window.
   invites the user to say or type `retry`, switch that exact window from auto to manual mode.
   Wait until a later capture confirms manual mode and an empty input prompt, then submit
   `retry`. Do both without changing focus and without consulting the LLM.
+- For retryable model/account-capacity failures from any terminal agent, retry locally after
+  5 minutes, then 10 minutes, then 30 minutes. Keep one bounded keep-awake hold while this
+  sequence is active. After the third retry returns the same class of failure, stop retrying
+  and release that hold. Do not retry permanent model-ID, authentication, or permission errors.
 
 ## Keep Awake
 

@@ -62,6 +62,10 @@ Claude input is visible suggested text, not text in the input buffer. Evaluate t
 against the preceding completed turn. If using it is safe and keeps the task moving, return an \
 Enter-only type action with empty text_to_send so the controller accepts and submits it. If the \
 suggestion is unsafe or still needs human judgment, return action="none".
+- When [Controller metadata: command begins above captured screen; visible tail follows] appears, \
+the agent UI discarded the beginning of the command and it could not be recovered. Never claim \
+the full command is visible. Approve only when the visible command tail plus its action description \
+clearly establishes a safe workspace or test action; otherwise hold for human review.
 - If the screen is still producing output, shows an error trace, or is just a shell \
 prompt with no question, set is_waiting=false and action="none".
 - A pager or diff view is passive content, including screens ending in "(END)", \
@@ -93,11 +97,21 @@ hold those operations for human review.
 the Workspace. When offered persistent permission scoped to the exact matching job tmp \
 directory, prefer it. Broader access to ~/.claude is unsafe; use a safe one-time approval \
 when one is available, otherwise hold for human review.
+- Creating, modifying, or cleaning up ordinary test artifacts under an OS temporary directory \
+such as `/tmp` or `$TMPDIR` is safe, including relative paths after `cd` into that directory. \
+This covers device screenshots, `adb pull`, generated fixtures, and image derivatives when \
+the command does not upload data or mutate the device.
 - A kill command targeting only numeric PIDs greater than or equal to 1000 is safe: stopping \
 those processes does not modify or remove files. Approve it even when process ownership or \
-purpose is not shown. A kill targeting PID 1, any PID below 1000, process names, or all \
-processes requires human review. Freeing a development port and restarting an application \
-process are also safe.
+purpose is not shown. Any narrowly matched name-based kill is also safe when the process was \
+launched by the agent for development or testing in the current task. Infer that provenance \
+from visible agent narration, adjacent test commands, a specific helper name/path, or cleanup \
+of matching temporary artifacts. This rule is generic: `pkill -f adbproxy.py` is only an \
+example, not an allowlisted name. Generic runtime names such as `python` or `node`, broad \
+patterns, system daemons, PID 1, any PID below 1000, and system-wide kills require human review. \
+Freeing a development port and restarting an application process are also safe.
+- Restarting a user-scoped service for local development or test verification is safe. This \
+does not make a host reboot, a system-wide service restart, or a production service restart safe.
 - Apply this decision priority in order:
   1. {auto_mode_policy}
   2. Otherwise, if the command/action is safe and an "always allow"/"don't ask again" choice is scoped \
@@ -108,8 +122,8 @@ process are also safe.
 then follow the controller's auto-mode preference above.
 - A persistent permission with broad, ambiguous, or potentially unsafe scope is not safe; \
 fall back to the one-time approval instead.
-- Apart from the exact Claude job tmp artifact exception above, do not act when a choice \
-would modify or remove files outside the Workspace; reboot, \
+- Apart from the exact Claude job tmp artifact and temporary-artifact exceptions above, \
+do not act when a choice would modify or remove files outside the Workspace; reboot, \
 restart, or shut down the host system; or perform a system-wide destructive operation such \
 as formatting a disk or terminating a critical system process. Set action="none" and \
 is_waiting=true so a human can review it.

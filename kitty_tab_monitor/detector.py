@@ -19,7 +19,7 @@ _DECISION_PATTERNS = [
     re.compile(r"(?i)\[\s*[yn]\s*/\s*[yn]\s*\]"),                     # [Y/n] [y/N]
     re.compile(r"(?:是\s*/\s*否|否\s*/\s*是|[\[【]\s*是\s*/\s*否\s*[\]】])"),
     re.compile(r"(?i)\b(?:s[ií]\s*/\s*no|no\s*/\s*s[ií])\b"),
-    re.compile(r"(?i)\b(do you want to|are you sure|"
+    re.compile(r"(?i)\b(do you want to|would you like to|are you sure|"
                r"select an option|choose one|"
                r"pick an option|which one)\b"),
     re.compile(
@@ -95,6 +95,25 @@ _AUTO_MODE_FAILURE = re.compile(
     r")"
 )
 
+_TRANSIENT_AGENT_MODEL_FAILURES = (
+    re.compile(
+        r"(?is)(?:^|\n)\s*(?:[●■]\s*)?"
+        r"(?:api\s+error|error|unexpected\s+status)\s*:?\s*"
+        r"(?:429|5\d\d)\b.{0,1000}?"
+        r"(?:no\s+available.{0,100}?accounts?.{0,100}?requested\s+model|"
+        r"(?:requested\s+)?model.{0,120}?"
+        r"(?:temporarily\s+unavailable|overloaded|at\s+capacity|"
+        r"capacity\s+exhausted|rate[- ]limited)|"
+        r"server[- ]side\s+issue.{0,120}?(?:temporary|try\s+again))"
+    ),
+    re.compile(
+        r"(?is)(?:^|\n)\s*(?:[●■]\s*)?(?:api\s+)?error\b.{0,300}?"
+        r"(?:model|inference\s+(?:service|gateway)).{0,160}?"
+        r"(?:temporarily\s+unavailable|overloaded|at\s+capacity).{0,300}?"
+        r"(?:try\s+again|retry)"
+    ),
+)
+
 _CLASSIFIER_BLOCKED_PATTERNS = (
     re.compile(
         r"(?is)\bclassifier\b.{0,200}?\b(?:block(?:s|ed|ing)?|"
@@ -164,11 +183,16 @@ _SELECTED_NUMBERED_OPTION = re.compile(
     rf"(?i)^\s*[{_SEL}]\s*\(?\d+[\.\)]\s+\S"
 )
 _AGENT_DECISION_HEADER = re.compile(
-    r"^\s*(?:Bash command|Shell command|Tool use)\b",
+    r"^\s*(?:Bash command|Shell command|Tool use|Monitor)\b",
     re.I,
 )
+_AGENT_COMMAND_BODY_LINE = re.compile(r"^\s*│")
+_DOLLAR_COMMAND_BODY_LINE = re.compile(r"^\s*\$\s+\S")
+_GENERIC_TOOL_HEADER = re.compile(r"^[^\W\d_][\w -]{0,47}$", re.UNICODE)
+_AGENT_COMMAND_GAP_BOUNDARY = re.compile(r"^\s*[●⏺✻⎿❯›]")
 _AGENT_DECISION_QUESTION = re.compile(
-    r"\b(?:do you want to proceed|select an option|choose one|pick an option)\b",
+    r"\b(?:do you want to proceed|would you like to run the following command|"
+    r"select an option|choose one|pick an option)\b",
     re.I,
 )
 _AGENT_DECISION_CONTROLS = re.compile(
@@ -224,6 +248,101 @@ _AGENT_UI_LINE = re.compile(
     r"^\s*[◼◻✔]\s"
     r")"
 )
+
+
+def _structural_command_header(lines: list[str], before: int):
+    """Find a complete adjacent pipe-body block under an unfamiliar tool title."""
+    body_lines = [
+        index
+        for index in range(before)
+        if _AGENT_COMMAND_BODY_LINE.match(lines[index])
+    ]
+    if not body_lines:
+        return None
+
+    groups = []
+    group = [body_lines[0]]
+    for index in body_lines[1:]:
+        if index == group[-1] + 1:
+            group.append(index)
+        else:
+            groups.append((group[0], group[-1]))
+            group = [index]
+    groups.append((group[0], group[-1]))
+
+    known_headers = [
+        index
+        for index in range(before)
+        if _AGENT_DECISION_HEADER.match(lines[index])
+    ]
+    for known in reversed(known_headers):
+        for first, last in groups:
+            if first <= known:
+                continue
+            header_gap = [
+                line for line in lines[known + 1:first] if line.strip()
+            ]
+            menu_gap = [
+                line for line in lines[last + 1:before] if line.strip()
+            ]
+            if (len(header_gap) <= 6 and len(menu_gap) <= 6
+                    and not any(_AGENT_COMMAND_GAP_BOUNDARY.match(line)
+                                for line in header_gap + menu_gap)):
+                return known
+
+    # An unfamiliar header can only introduce the first visible pipe block.
+    # Later blocks may be approval-gate explanations that also use a pipe.
+    for first, last in groups[:1]:
+        menu_gap = [line for line in lines[last + 1:before] if line.strip()]
+        if len(menu_gap) > 6 or any(
+            _AGENT_COMMAND_GAP_BOUNDARY.match(line) for line in menu_gap
+        ):
+            continue
+        header = first - 1
+        while header >= 0 and not lines[header].strip():
+            header -= 1
+        if header < 0:
+            continue
+        title = lines[header].strip()
+        if _GENERIC_TOOL_HEADER.fullmatch(title):
+            return header
+    return None
+
+
+def _structural_command_tail(lines: list[str], before: int):
+    """Find an adjacent visible command tail whose header scrolled out of the TUI."""
+    body_lines = [
+        index
+        for index in range(before)
+        if _AGENT_COMMAND_BODY_LINE.match(lines[index])
+    ]
+    if not body_lines:
+        return None
+
+    groups = []
+    group = [body_lines[0]]
+    for index in body_lines[1:]:
+        if index == group[-1] + 1:
+            group.append(index)
+        else:
+            groups.append((group[0], group[-1]))
+            group = [index]
+    groups.append((group[0], group[-1]))
+
+    # Prefer the earliest adjacent group. A later pipe block can be the gate's
+    # diagnostic rather than command text (for example "Contains ...").
+    for first, last in groups:
+        menu_gap = [line for line in lines[last + 1:before] if line.strip()]
+        if len(menu_gap) > 6:
+            continue
+        if any(
+            _AGENT_COMMAND_GAP_BOUNDARY.match(line)
+            or _AGENT_OUTPUT_BOUNDARY.match(line)
+            for line in menu_gap
+        ):
+            continue
+        return first, last
+    return None
 
 
 def _tail(text: str, n: int) -> str:
@@ -415,7 +534,27 @@ def interaction_surface(text: str, n: int = 40) -> str:
                 index for index, line in enumerate(lines[:selected_index + 1])
                 if _AGENT_DECISION_QUESTION.search(line)
             ]
-            start = questions[-1] if questions else max(0, selected_index - 4)
+            question = questions[-1] if questions else selected_index
+            has_following_dollar_command = any(
+                _DOLLAR_COMMAND_BODY_LINE.match(line)
+                for line in lines[question + 1:selected_index]
+            )
+            structural_header = (
+                None
+                if has_following_dollar_command
+                else _structural_command_header(lines, question)
+            )
+            if has_following_dollar_command:
+                start = question
+            elif structural_header is not None:
+                start = structural_header
+            else:
+                command_tail = _structural_command_tail(lines, question)
+                start = (
+                    command_tail[0]
+                    if command_tail is not None
+                    else question if questions else max(0, selected_index - 4)
+                )
 
         end = len(lines)
         for index in range(selected_index + 1, len(lines)):
@@ -525,6 +664,12 @@ def looks_like_auto_mode_failure(text: str, n: int = 20) -> bool:
     # approval menu. A newer decision supersedes that stale failure state.
     newer_text = tail[failures[-1].end():]
     return not any(pattern.search(newer_text) for pattern in _DECISION_PATTERNS)
+
+
+def looks_like_transient_agent_model_failure(text: str, n: int = 40) -> bool:
+    """Detect retryable model-capacity failures from any terminal agent."""
+    surface = interaction_surface(text, n)
+    return any(pattern.search(surface) for pattern in _TRANSIENT_AGENT_MODEL_FAILURES)
 
 
 def looks_like_classifier_retry_offer(text: str, n: int = 40) -> bool:

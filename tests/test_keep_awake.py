@@ -278,6 +278,47 @@ class LeaseTests(unittest.TestCase):
         timers[0].fire()
         killpg.assert_called_once_with(process.pid, signal.SIGTERM)
 
+    @unittest.skipIf(os.name == "nt", "POSIX process-group behavior")
+    @patch("kitty_tab_monitor.keep_awake.os.killpg")
+    def test_bounded_retry_hold_releases_expired_lease(self, killpg):
+        clock = Clock()
+        lease, popen, process = self.make_lease(clock=clock)
+
+        lease.set_hold(True)
+        clock.now += 1000
+        lease.tick()
+
+        popen.assert_called_once()
+        killpg.assert_not_called()
+
+        lease.set_hold(False)
+
+        killpg.assert_called_once_with(process.pid, signal.SIGTERM)
+
+    def test_retry_hold_preserves_activity_from_other_windows(self):
+        clock = Clock()
+        timers = []
+
+        def make_timer(delay, callback):
+            timer = FakeTimer(delay, callback)
+            timers.append(timer)
+            return timer
+
+        lease, _popen, process = self.make_lease(
+            clock=clock,
+            timer_factory=make_timer,
+        )
+
+        lease.set_hold(True)
+        clock.now += 5
+        lease.renew()
+        clock.now += 2
+        lease.set_hold(False)
+
+        self.assertIs(lease.process, process)
+        self.assertEqual(len(timers), 1)
+        self.assertEqual(timers[0].delay, 8.0)
+
     def test_competing_monitor_does_not_start_an_inhibitor(self):
         messages = []
         lease, popen, _process = self.make_lease(

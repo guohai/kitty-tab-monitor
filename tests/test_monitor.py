@@ -1,7 +1,7 @@
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from kitty_tab_monitor.detector import WindowState, signature
 from kitty_tab_monitor.monitor import Monitor
@@ -100,7 +100,7 @@ class MonitorActionTests(unittest.TestCase):
 
         self.assertEqual(
             messages[0],
-            "starting: version=0.3.1 build_date=2026-09-09 model=test-model "
+            "starting: version=0.3.2 build_date=2026-09-10 model=test-model "
             "dry_run=False auto_mode=False poll=1.0s socket=(auto-discover) "
             "auto_fallback=120s "
             "keep_awake=disabled lease=600s",
@@ -243,6 +243,163 @@ class MonitorActionTests(unittest.TestCase):
         monitor.rc.send_key.assert_not_called()
         monitor.rc.send_text.assert_not_called()
         decide_mock.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    @patch("kitty_tab_monitor.monitor.time.monotonic", return_value=100.0)
+    def test_transient_model_failure_schedules_locally_without_llm(
+        self, _monotonic, decide_mock
+    ):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        monitor.rc.get_text.return_value = (
+            "● API Error: 500 No available Claude accounts support the requested "
+            "model: claude-opus-5. This is a server-side issue, usually temporary "
+            "— try again in a moment.\n"
+            "✻ Brewed for 6m 31s · done\n\n"
+            "❯\nmanual mode on"
+        )
+
+        monitor.tick()
+        monitor.tick()
+
+        decide_mock.assert_not_called()
+        monitor.rc.send_text.assert_not_called()
+        monitor.awake.set_hold.assert_called_once_with(True)
+        self.assertEqual(
+            monitor.transient_model_retries[11]["next_retry_at"],
+            400.0,
+        )
+
+    @patch("kitty_tab_monitor.monitor.time.monotonic")
+    def test_transient_model_failure_retries_at_5_10_30_then_stops(
+        self, monotonic
+    ):
+        messages = []
+        monitor = self.make_monitor(logger=messages.append)
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.send_text.return_value = True
+        state = WindowState()
+        window = {"window_id": 11, "tab_id": 4}
+
+        def failure(turn):
+            return (
+                f"❯ retry-{turn}\n"
+                "■ unexpected status 503: No available Codex accounts support "
+                "the requested model gpt-5.6-sol. Please try again.\n"
+                "✻ Worked for 2s · done\n\n"
+                "›\naccept edits on"
+            )
+
+        def recover(screen, now):
+            monotonic.return_value = now
+            monitor.rc.get_text.return_value = screen
+            return monitor._recover_transient_model_failure(
+                window,
+                state,
+                signature(screen, monitor.cfg.capture_lines),
+                screen,
+                running_task=False,
+                paused=True,
+                remote_down=False,
+            )
+
+        first = failure(0)
+        self.assertTrue(recover(first, 100.0))
+        self.assertTrue(recover(first, 399.9))
+        monitor.rc.send_text.assert_not_called()
+        self.assertTrue(recover(first, 400.0))
+
+        second = failure(1)
+        self.assertTrue(recover(second, 401.0))
+        self.assertTrue(recover(second, 1000.9))
+        self.assertTrue(recover(second, 1001.0))
+
+        third = failure(2)
+        self.assertTrue(recover(third, 1002.0))
+        self.assertTrue(recover(third, 2802.0))
+
+        fourth = failure(3)
+        self.assertTrue(recover(fourth, 2803.0))
+        self.assertTrue(recover(fourth, 9999.0))
+
+        self.assertEqual(
+            monitor.rc.send_text.call_args_list,
+            [
+                call(11, "retry\r"),
+                call(11, "retry\r"),
+                call(11, "retry\r"),
+            ],
+        )
+        self.assertTrue(monitor.transient_model_retries[11]["exhausted"])
+        self.assertEqual(
+            [item.args[0] for item in monitor.awake.set_hold.call_args_list],
+            [True, False],
+        )
+        self.assertIn("retries exhausted", messages[-1])
+
+    @patch("kitty_tab_monitor.monitor.time.monotonic", return_value=100.0)
+    def test_transient_model_retry_success_releases_bounded_hold(self, _monotonic):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.send_text.return_value = True
+        state = WindowState()
+        window = {"window_id": 11, "tab_id": 4}
+        failure = (
+            "API Error: 529 The requested model is temporarily unavailable at "
+            "capacity. Please retry.\n✻ Worked for 2s · done\n❯\nmanual mode on"
+        )
+        failure_sig = signature(failure, monitor.cfg.capture_lines)
+
+        monitor._recover_transient_model_failure(
+            window,
+            state,
+            failure_sig,
+            failure,
+            running_task=False,
+            paused=True,
+            remote_down=False,
+        )
+        monitor.transient_model_retries[11]["next_retry_at"] = 100.0
+        monitor.rc.get_text.return_value = failure
+        monitor._recover_transient_model_failure(
+            window,
+            state,
+            failure_sig,
+            failure,
+            running_task=False,
+            paused=True,
+            remote_down=False,
+        )
+        running = "● Working…\n❯\naccept edits on"
+        monitor._recover_transient_model_failure(
+            window,
+            state,
+            signature(running, monitor.cfg.capture_lines),
+            running,
+            running_task=True,
+            paused=False,
+            remote_down=False,
+        )
+        success = "● Done.\n✻ Worked for 3s · done\n❯\naccept edits on"
+        monitor._recover_transient_model_failure(
+            window,
+            state,
+            signature(success, monitor.cfg.capture_lines),
+            success,
+            running_task=False,
+            paused=True,
+            remote_down=False,
+        )
+
+        self.assertNotIn(11, monitor.transient_model_retries)
+        self.assertEqual(
+            [item.args[0] for item in monitor.awake.set_hold.call_args_list],
+            [True, False],
+        )
 
     @patch.object(Monitor, "_handle")
     def test_screen_changes_renew_one_shared_lease(self, _handle):
@@ -737,6 +894,242 @@ class MonitorActionTests(unittest.TestCase):
             "source .env 2>/dev/null; npx tsx -e \" import { stopModerator } from "
             "'./server/agora'; stopModerator('A46').then(() => console.log('stopped ok')); \"",
         )
+
+    def test_extracts_monitor_command_context(self):
+        screen = (
+            "Monitor\n\n"
+            "  │ while true; do s=$(gh run view 123 --json status); "
+            "sleep 30; done\n"
+            "Release workflow outcome\n\n"
+            "Contains case_statement\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "2. No"
+        )
+
+        self.assertTrue(Monitor._command_approval_has_body(screen))
+        self.assertEqual(
+            Monitor._screen_context(screen),
+            "while true; do s=$(gh run view 123 --json status); sleep 30; done",
+        )
+
+    def test_validates_unknown_structural_tool_header(self):
+        screen = (
+            "Execute command\n\n"
+            "  │ cargo test --workspace\n"
+            "Run project tests\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "2. No"
+        )
+
+        self.assertTrue(Monitor._command_approval_has_body(screen))
+        self.assertEqual(
+            Monitor._screen_context(screen),
+            "cargo test --workspace",
+        )
+
+    def test_recovers_offscreen_command_body_from_bounded_scrollback(self):
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        visible = (
+            "This command requires approval\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "2. Yes, and don't ask again for: python3 -\n"
+            "3. Yes, and switch to auto mode\n"
+            "4. No\n"
+            "Esc to cancel · Tab to amend"
+        )
+        scrollback = (
+            "older unrelated transcript\n"
+            "Bash command\n"
+            "Tip: auto mode handles these prompts for you\n\n"
+            "  │ cd /Users/brent/Dev/Agora.Build/TermCap\n"
+            "  │ python3 - <<'PY'\n"
+            "  │ p='.github/workflows/ci.yml'; s=open(p).read()\n"
+            "  │ open(p,'w').write(s)\n"
+            "  │ PY\n"
+            "  │ grep -A10 'Install tmux' .github/workflows/ci.yml\n"
+            "Add zsh to CI so both shell paths are covered\n\n"
+            + visible
+        )
+        monitor.rc.get_text.return_value = scrollback
+
+        surface, recovered = monitor._decision_surface_with_scrollback(32, visible)
+
+        self.assertTrue(recovered)
+        self.assertIn("python3 - <<'PY'", surface)
+        self.assertIn("open(p,'w').write(s)", surface)
+        self.assertNotIn("older unrelated transcript", surface)
+        self.assertEqual(
+            Monitor._screen_context(surface),
+            "cd /Users/brent/Dev/Agora.Build/TermCap python3 - <<'PY' "
+            "p='.github/workflows/ci.yml'; s=open(p).read() "
+            "open(p,'w').write(s) PY grep -A10 'Install tmux' "
+            ".github/workflows/ci.yml",
+        )
+        monitor.rc.get_text.assert_called_once_with(32, extent="all")
+
+    def test_does_not_attach_unrelated_old_command_to_bodyless_menu(self):
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        visible = (
+            "This command requires approval\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "2. No"
+        )
+        monitor.rc.get_text.return_value = (
+            "Bash command\n"
+            "  │ dangerous-old-command\n"
+            "Run shell command\n"
+            "⎿ old output\n"
+            "● A different operation started\n"
+            + visible
+        )
+
+        surface, recovered = monitor._decision_surface_with_scrollback(32, visible)
+
+        self.assertFalse(recovered)
+        self.assertEqual(surface, "Do you want to proceed?\n❯ 1. Yes\n2. No")
+        self.assertNotIn("dangerous-old-command", surface)
+
+    def test_invalid_visible_command_block_is_reduced_to_menu_only(self):
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        visible = (
+            "Bash command\n"
+            "  │ stale-command\n"
+            "Run shell command\n"
+            "⎿ old output\n"
+            "● A different operation started\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "2. No"
+        )
+        monitor.rc.get_text.return_value = visible
+
+        surface, recovered = monitor._decision_surface_with_scrollback(32, visible)
+
+        self.assertFalse(recovered)
+        self.assertEqual(surface, "Do you want to proceed?\n❯ 1. Yes\n2. No")
+        self.assertNotIn("stale-command", surface)
+
+    def test_preserves_adjacent_visible_tail_when_agent_ui_lost_header(self):
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        visible = (
+            "  │     assert!(stdout.contains(&serial));\n"
+            "  │     share.stop().await;\n"
+            "  │ }\n"
+            "  │ EOF\n"
+            "  │ cargo test --test device_share\n"
+            "Add open-share integration tests\n\n"
+            "Contains brace with quote character (expansion obfuscation)\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "2. No"
+        )
+        monitor.rc.get_text.return_value = visible
+
+        surface, recovered = monitor._decision_surface_with_scrollback(32, visible)
+
+        self.assertTrue(recovered)
+        self.assertTrue(surface.startswith(
+            "[Controller metadata: command begins above captured screen; "
+            "visible tail follows]"
+        ))
+        self.assertTrue(Monitor._command_approval_has_visible_tail(surface))
+        self.assertFalse(Monitor._command_approval_has_body(surface))
+        self.assertIn("cargo test --test device_share", surface)
+        self.assertEqual(
+            Monitor._screen_context(surface),
+            "assert!(stdout.contains(&serial)); share.stop().await; } EOF "
+            "cargo test --test device_share",
+        )
+
+    def test_rejects_visible_tail_separated_from_menu_by_agent_output(self):
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        visible = (
+            "  │ stale-command-tail\n"
+            "Run old command\n"
+            "⎿ old output\n"
+            "● A different operation started\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "2. No"
+        )
+        monitor.rc.get_text.return_value = visible
+
+        surface, recovered = monitor._decision_surface_with_scrollback(32, visible)
+
+        self.assertFalse(recovered)
+        self.assertEqual(surface, "Do you want to proceed?\n❯ 1. Yes\n2. No")
+        self.assertNotIn("stale-command-tail", surface)
+
+    def test_command_body_uses_approval_marker_nearest_active_menu(self):
+        surface = (
+            "Bash command\n"
+            "  │ python3 - <<'PY'\n"
+            "  │ prompt = 'This command requires approval'\n"
+            "  │ print(prompt)\n"
+            "  │ PY\n"
+            "Inspect an approval fixture\n\n"
+            "This command requires approval\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "2. No"
+        )
+
+        self.assertTrue(Monitor._command_approval_has_body(surface))
+
+    def test_command_body_does_not_require_explicit_approval_sentence(self):
+        surface = (
+            "Bash command\n"
+            "  │ cargo fmt && cargo clippy\n"
+            "Format and inspect the project\n\n"
+            "│ command contains operations that require explicit approval\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "2. No"
+        )
+
+        self.assertTrue(Monitor._command_approval_has_body(surface))
+
+    @patch.object(Monitor, "_handle")
+    def test_offscreen_command_recovery_uses_strict_visible_target(self, handle):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        visible = (
+            "This command requires approval\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "2. Yes, and don't ask again for: python3 -\n"
+            "3. No"
+        )
+        scrollback = (
+            "Bash command\n"
+            "  │ cd /repo\n"
+            "  │ python3 - <<'PY'\n"
+            "  │ print('check')\n"
+            "  │ PY\n"
+            "Inspect project data\n\n"
+            + visible
+        )
+        monitor.rc.get_text.side_effect = lambda _wid, extent="screen": (
+            scrollback if extent == "all" else visible
+        )
+
+        monitor.tick()
+        monitor.tick()
+
+        handle.assert_called_once()
+        self.assertIn("print('check')", handle.call_args.kwargs["decision_surface"])
+        self.assertTrue(handle.call_args.kwargs["strict_target"])
 
     @patch.object(Monitor, "_handle")
     def test_get_text_failure_preserves_valid_screen_for_retry(self, handle):

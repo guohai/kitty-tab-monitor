@@ -252,6 +252,7 @@ class KeepAwakeLease:
         self.timer_factory = timer_factory or threading.Timer
         self.process = None
         self.deadline = 0.0
+        self.held = False
         self._expiry_timer = None
         self._timer_generation = 0
         self._state_lock = threading.RLock()
@@ -272,12 +273,40 @@ class KeepAwakeLease:
         with self._state_lock:
             self._ensure_running()
             self.deadline = self.clock() + self.lease_seconds
-            self._arm_expiry_timer()
+            if not self.held:
+                self._arm_expiry_timer()
+
+    def set_hold(self, active: bool) -> None:
+        """Boundedly suspend expiry while a controller-managed retry is pending."""
+        if not self.enabled:
+            return
+        with self._state_lock:
+            active = bool(active)
+            if active == self.held:
+                if active:
+                    self._ensure_running()
+                return
+            self.held = active
+            if active:
+                self._cancel_expiry_timer()
+                self._ensure_running()
+                return
+            now = self.clock()
+            if self.deadline > now:
+                self._ensure_running()
+                self._arm_expiry_timer()
+            else:
+                self.deadline = 0.0
+                self._cancel_expiry_timer()
+                self._stop("after bounded hold")
 
     def tick(self) -> None:
         if not self.enabled:
             return
         with self._state_lock:
+            if self.held:
+                self._ensure_running()
+                return
             now = self.clock()
             if self.deadline and now >= self.deadline:
                 self.deadline = 0.0
@@ -290,6 +319,7 @@ class KeepAwakeLease:
 
     def close(self) -> None:
         with self._state_lock:
+            self.held = False
             self.deadline = 0.0
             self._cancel_expiry_timer()
             self._stop("on shutdown")
@@ -318,6 +348,8 @@ class KeepAwakeLease:
             if generation != self._timer_generation:
                 return
             self._expiry_timer = None
+            if self.held:
+                return
             now = self.clock()
             if not self.deadline:
                 return

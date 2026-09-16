@@ -7,6 +7,7 @@ from kitty_tab_monitor.detector import (
     interaction_surface,
     looks_like_auto_mode_failure,
     looks_like_classifier_retry_offer,
+    looks_like_transient_agent_model_failure,
     looks_like_decision,
     looks_like_pager,
     looks_like_password,
@@ -267,6 +268,92 @@ class StabilityTests(unittest.TestCase):
         self.assertNotIn("Old transcript question", surface)
         self.assertNotIn("auto mode on", surface)
 
+    def test_interaction_surface_keeps_monitor_command_block(self):
+        screen = (
+            "⏺ The release build is running.\n"
+            "⏺ Monitor(release workflow outcome)\n"
+            "────────────────────────\n"
+            "Monitor\n\n"
+            "  │ while true; do status=$(gh run view 123 --json status); "
+            "sleep 30; done\n"
+            "Watch release workflow outcome\n\n"
+            "Contains case_statement\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "2. No"
+        )
+
+        surface = interaction_surface(screen, 40)
+
+        self.assertTrue(surface.startswith("Monitor"))
+        self.assertIn("while true; do status=", surface)
+        self.assertIn("❯ 1. Yes", surface)
+
+    def test_interaction_surface_structurally_keeps_unknown_tool_header(self):
+        screen = (
+            "Execute command\n\n"
+            "  │ cargo test --workspace\n"
+            "Run project tests\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "2. No"
+        )
+
+        surface = interaction_surface(screen, 40)
+
+        self.assertTrue(surface.startswith("Execute command"))
+        self.assertIn("cargo test --workspace", surface)
+
+    def test_interaction_surface_keeps_codex_command_approval(self):
+        screen = (
+            "• Running systemctl --user restart example.service\n\n"
+            "Would you like to run the following command?\n\n"
+            "Environment: local\n\n"
+            "Reason: May I restart the user service for a local test?\n\n"
+            "$ systemctl --user restart example.service; systemctl --user "
+            "is-active example.service\n\n"
+            "› 1. Yes, proceed (y)\n"
+            "  2. No (esc)\n\n"
+            "Press enter to confirm or esc to cancel"
+        )
+
+        surface = interaction_surface(screen, 40)
+
+        self.assertTrue(surface.startswith("Would you like to run"))
+        self.assertIn("$ systemctl --user restart example.service", surface)
+        self.assertIn("› 1. Yes, proceed (y)", surface)
+        self.assertNotIn("• Running", surface)
+
+    def test_interaction_surface_keeps_adjacent_headerless_command_tail(self):
+        screen = (
+            "  │ second half of a command\n"
+            "Run project tests\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "2. No"
+        )
+
+        surface = interaction_surface(screen, 40)
+
+        self.assertIn("second half of a command", surface)
+        self.assertTrue(surface.startswith("  │ second half of a command"))
+
+    def test_interaction_surface_rejects_headerless_tail_across_agent_output(self):
+        screen = (
+            "  │ stale command tail\n"
+            "Run project tests\n"
+            "⎿ old command output\n"
+            "● A different operation started\n\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "2. No"
+        )
+
+        surface = interaction_surface(screen, 40)
+
+        self.assertNotIn("stale command tail", surface)
+        self.assertTrue(surface.startswith("Do you want to proceed?"))
+
     def test_interaction_surface_extracts_lettered_product_choice(self):
         screen = (
             "B locked: every feature is available free.\n\n"
@@ -394,6 +481,48 @@ class StabilityTests(unittest.TestCase):
                 self.assertTrue(looks_like_auto_mode_failure(screen))
         self.assertFalse(looks_like_auto_mode_failure("Model unavailable"))
         self.assertFalse(looks_like_auto_mode_failure("Initializing\u2026"))
+
+    def test_detects_transient_model_failures_across_agents(self):
+        screens = (
+            (
+                "● API Error: 500 No available Claude accounts support the requested "
+                "model: claude-opus-5. This is a server-side issue, usually temporary "
+                "— try again in a moment.\n\n✻ Brewed for 6m 31s · done\n❯"
+            ),
+            (
+                "■ unexpected status 503: No available Codex accounts support the "
+                "requested model gpt-5.6-sol. Please try again.\n\n›"
+            ),
+            (
+                "API Error: 529 The requested model is temporarily unavailable because "
+                "the inference service is at capacity. Retry shortly.\n\n❯"
+            ),
+        )
+
+        for screen in screens:
+            with self.subTest(screen=screen[:60]):
+                self.assertTrue(looks_like_transient_agent_model_failure(screen))
+
+    def test_permanent_model_and_auth_errors_are_not_retried(self):
+        screens = (
+            "HTTP 404: model_not_found: The model gpt-5.5 does not exist.",
+            "API Error: 401 invalid authentication token.",
+            "API Error: 403 permission denied for this model.",
+            "The model configuration is unavailable in this version.",
+        )
+
+        for screen in screens:
+            with self.subTest(screen=screen):
+                self.assertFalse(looks_like_transient_agent_model_failure(screen))
+
+    def test_new_shell_prompt_supersedes_old_transient_model_failure(self):
+        screen = (
+            "API Error: 500 No available accounts support the requested model. "
+            "This is a server-side issue, usually temporary; try again.\n"
+            "user@host:~/project$ git status"
+        )
+
+        self.assertFalse(looks_like_transient_agent_model_failure(screen))
 
     def test_new_decision_supersedes_stale_auto_mode_rate_limit(self):
         screen = (
