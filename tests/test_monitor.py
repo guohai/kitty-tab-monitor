@@ -1330,6 +1330,80 @@ class MonitorActionTests(unittest.TestCase):
         monitor.rc.send_text.assert_called_once_with(11, "yes\r")
         monitor.rc.send_key.assert_not_called()
 
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_continuation_waits_for_manual_adb_pairing(self, decide_mock):
+        messages = []
+        monitor = self.make_monitor(logger=messages.append)
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        screen = (
+            "Pair the device now. I'm waiting for Successfully paired.\n"
+            "* Worked for 4s - done\n"
+            "❯\u00a0continue\n"
+            "auto mode on · for agents"
+        )
+        monitor.rc.get_text.return_value = screen
+        monitor.rc.get_text_with_cursor.return_value = (screen, (3, 3))
+
+        monitor.tick()
+        monitor.tick()
+
+        decide_mock.assert_not_called()
+        monitor.rc.send_key.assert_not_called()
+        monitor.rc.send_text.assert_not_called()
+        self.assertIn("HELD FOR HUMAN REVIEW", messages[-1])
+        details = json.loads(messages[-1].split(" :: ", 1)[1])
+        self.assertEqual(details["reason"], "manual adb pairing pending")
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_continuation_resumes_after_adb_pairing_success(self, decide_mock):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        screen = (
+            "Ran adb pair for the requested device.\n"
+            "Successfully paired to 192.0.2.10:37123 [guid=adb-test].\n"
+            "* Worked for 4s - done\n"
+            "❯\u00a0continue\n"
+            "auto mode on · for agents"
+        )
+        monitor.rc.get_text.return_value = screen
+        monitor.rc.get_text_with_cursor.return_value = (screen, (4, 3))
+        monitor.rc.send_text.return_value = True
+
+        monitor.tick()
+        monitor.tick()
+
+        decide_mock.assert_not_called()
+        monitor.rc.send_text.assert_called_once_with(11, "continue\r")
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_workspace_file_edit_selects_one_time_yes(self, decide_mock):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        screen = (
+            "designs/atem-memory.md\n"
+            "375 +### Credential references\n"
+            "382 +atem memory add \\\"DialF's OpenAI key is the vault credential dialf/openai\\\"\n"
+            "387 +OPENAI_API_KEY=\\\"$(atem vault get dialf/openai)\\\" ./deploy.sh\n"
+            "Do you want to make this edit to atem-memory.md?\n"
+            "❯ 1. Yes\n"
+            "  2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)\n"
+            "  3. No"
+        )
+        monitor.rc.get_text.return_value = screen
+        monitor.rc.send_text.return_value = True
+
+        monitor.tick()
+        monitor.tick()
+
+        decide_mock.assert_not_called()
+        monitor.rc.send_text.assert_called_once_with(11, "1\r")
+
     @patch(
         "kitty_tab_monitor.monitor.decide",
         return_value=({

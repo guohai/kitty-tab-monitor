@@ -66,10 +66,26 @@ _COMMAND_APPROVAL_MENU = re.compile(
     r"would you like to run the following command\?).{0,1500}?"
     r"(?:^|\n)\s*[❯›▶→➤>]\s*1[.)]?\s+"
 )
+_FILE_EDIT_APPROVAL_QUESTION = re.compile(
+    r"(?im)^\s*Do you want to make this edit to\s+(?P<path>[^?\r\n]+)\?\s*$"
+)
 _AGENT_OUTPUT_MARKER = re.compile(r"^\s*[●⏺✻⎿❯›]")
 _SCROLLBACK_RECOVERY_LINES = 240
 _TRUNCATED_COMMAND_METADATA = (
     "[Controller metadata: command begins above captured screen; visible tail follows]"
+)
+_GHOST_SUGGESTION_METADATA = (
+    "[Controller metadata: cursor-confirmed Claude ghost suggestion]"
+)
+_ADB_PAIRING_REQUEST = re.compile(
+    r"(?is)\b(?:"
+    r"adb\s+pair\b|pair device with pairing code\b|enter pairing code\b|"
+    r"pair(?:ing)?\s+(?:the\s+)?(?:device|phone)\b|pair\s+again\b|"
+    r"(?:tell me|let me know|wait(?:ing)?)\b.{0,100}\bSuccessfully paired\b"
+    r")"
+)
+_ADB_PAIRING_SUCCESS = re.compile(
+    r"(?im)^\s*Successfully paired to\s+\S+"
 )
 
 
@@ -439,9 +455,44 @@ class Monitor:
         return (
             f"{preceding}\n\n" if preceding else ""
         ) + (
-            "[Controller metadata: cursor-confirmed Claude ghost suggestion]\n"
+            f"{_GHOST_SUGGESTION_METADATA}\n"
             + prompt.group(0).strip()
         )
+
+    @staticmethod
+    def _manual_adb_pairing_pending(surface: str) -> bool:
+        """Keep suggested input behind the user's short-lived pairing code."""
+        return bool(
+            _ADB_PAIRING_REQUEST.search(surface)
+            and not _ADB_PAIRING_SUCCESS.search(surface)
+        )
+
+    @staticmethod
+    def _local_file_edit_decision(text: str):
+        """Approve an explicit one-time edit to a relative workspace file."""
+        surface = interaction_surface(text, 40)
+        question = _FILE_EDIT_APPROVAL_QUESTION.search(surface)
+        first_option = any(
+            _APPROVAL_FIRST_OPTION.match(line)
+            for line in surface.splitlines()
+        )
+        if question is None or not first_option:
+            return None
+        path = question.group("path").strip().strip("`\"")
+        if (
+            not path
+            or path.startswith(("/", "~"))
+            or any(part == ".." for part in path.split("/"))
+        ):
+            return None
+        return {
+            "is_waiting": True,
+            "action": "type",
+            "text_to_send": "1",
+            "press_enter": True,
+            "confidence": 1.0,
+            "reason": "safe workspace file edit",
+        }
 
     def _cursor_confirms_suggestion(
         self, wid: int, text: str, expected_sig: str
@@ -1036,8 +1087,22 @@ class Monitor:
             self.extra_continuation_values,
             self.cfg.capture_lines,
         )
-        err = None
         if decision is None:
+            decision = self._local_file_edit_decision(text)
+        err = None
+        suggested_input = (
+            decision is not None or _GHOST_SUGGESTION_METADATA in tail
+        )
+        if suggested_input and self._manual_adb_pairing_pending(tail):
+            decision = {
+                "is_waiting": True,
+                "action": "none",
+                "text_to_send": "",
+                "press_enter": False,
+                "confidence": 1.0,
+                "reason": "manual adb pairing pending",
+            }
+        elif decision is None:
             decision, err = decide(
                 self.cfg,
                 title,

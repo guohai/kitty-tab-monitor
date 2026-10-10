@@ -48,6 +48,22 @@ class PostStreamTests(unittest.TestCase):
         self.assertEqual(error, "request timed out after 60s")
         self.assertEqual(urlopen.call_args.kwargs["timeout"], 60.0)
 
+    @patch("kitty_tab_monitor.llm.urllib.request.urlopen")
+    def test_accepts_non_streaming_json_gateway_response(self, urlopen):
+        response = FakeResponse([
+            b'{"choices":[{"message":{"content":"{\\"action\\":\\"none\\"}"}}]}\n'
+        ])
+        urlopen.return_value = response
+        config = SimpleNamespace(
+            openai_api_key="test-key",
+            openai_base_url="https://example.test/v1",
+        )
+
+        text, error = _post_stream(config, {"model": "test-model"})
+
+        self.assertEqual(text, '{"action":"none"}')
+        self.assertIsNone(error)
+
 
 class PromptTests(unittest.TestCase):
     @patch("kitty_tab_monitor.llm._post_stream")
@@ -96,6 +112,8 @@ class PromptTests(unittest.TestCase):
         self.assertIn("Generic runtime names such as", system_prompt)
         self.assertIn("broad patterns, system daemons", system_prompt)
         self.assertIn("Restarting a user-scoped service", system_prompt)
+        self.assertIn("documents credential references, vault names", system_prompt)
+        self.assertIn("one-time file edit", system_prompt)
         self.assertIn("system-wide service restart", system_prompt)
         self.assertIn('Approval-gate labels such as "Parse error"', system_prompt)
         self.assertIn('Never choose "No" merely because', system_prompt)
@@ -197,6 +215,48 @@ class PromptTests(unittest.TestCase):
         system_prompt = request["messages"][0]["content"]
         self.assertTrue(system_prompt.startswith("Custom safety policy."))
         self.assertIn("Treat auto-mode options as unavailable", system_prompt)
+
+    @patch("kitty_tab_monitor.llm._post_stream")
+    def test_retries_blank_model_response_without_json_mode(self, post_stream):
+        response = json.dumps({
+            "is_waiting": False,
+            "action": "none",
+            "text_to_send": "",
+            "press_enter": False,
+            "confidence": 0.9,
+            "reason": "No prompt",
+        })
+        post_stream.side_effect = [("", None), (response, None)]
+        config = SimpleNamespace(
+            openai_api_key="test-key",
+            openai_base_url="https://example.test/v1",
+            model="test-model",
+            system_prompt="",
+            user_prompt_template="",
+        )
+
+        decision, error = decide(config, "agent", "prompt")
+
+        self.assertIsNone(error)
+        self.assertEqual(decision["action"], "none")
+        self.assertEqual(post_stream.call_count, 2)
+        self.assertTrue(post_stream.call_args_list[1].args[1]["stream"])
+
+    @patch("kitty_tab_monitor.llm._post_stream", return_value=("", None))
+    def test_reports_blank_model_response_after_retry(self, post_stream):
+        config = SimpleNamespace(
+            openai_api_key="test-key",
+            openai_base_url="https://example.test/v1",
+            model="test-model",
+            system_prompt="",
+            user_prompt_template="",
+        )
+
+        decision, error = decide(config, "agent", "prompt")
+
+        self.assertIsNone(decision)
+        self.assertEqual(error, "empty model response after retry")
+        self.assertEqual(post_stream.call_count, 2)
 
     @patch("kitty_tab_monitor.llm._post_stream")
     def test_marks_remote_session_without_trusting_local_workspace(self, post_stream):

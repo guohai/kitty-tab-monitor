@@ -214,6 +214,9 @@ class StabilityTests(unittest.TestCase):
             with self.subTest(language=language):
                 self.assertTrue(looks_like_password(screen))
 
+    def test_blocks_adb_pairing_code_prompt(self):
+        self.assertTrue(looks_like_password("Enter pairing code: "))
+
     def test_shortcuts_footer_alone_is_not_a_decision_prompt(self):
         screen = "Finished.\n\n❯\n⏸ manual mode on · ? for shortcuts · ← for agents"
 

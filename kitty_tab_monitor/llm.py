@@ -73,6 +73,10 @@ prompt with no question, set is_waiting=false and action="none".
 return "q", Space, Enter, or another pager key for it.
 - Pick the best option that keeps a safe task moving (e.g. "Yes", "1", "y"). Creating, \
 modifying, or removing files inside the stated Workspace is allowed.
+- A workspace file edit that documents credential references, vault names, or clearly labeled \
+placeholder examples (such as `sk-...`) does not expose a secret. Approve the one-time file \
+edit when it is otherwise safe; do not choose a broad session-wide auto-approve option merely \
+to avoid the prompt.
 - Approval-gate labels such as "Parse error", "Contains simple_expansion", or "cannot be \
 statically analyzed" describe why the agent is asking permission; they do not mean the \
 command ran or failed. Judge the actual command. Never choose "No" merely because of such \
@@ -155,7 +159,7 @@ def _headers(cfg) -> dict:
 
 
 def _post_stream(cfg, body: dict):
-    """POST a streaming chat request; return (assembled_text, error)."""
+    """POST a chat request; accept SSE and ordinary JSON gateway responses."""
     deadline = time.monotonic() + _REQUEST_TIMEOUT_SECONDS
     req = urllib.request.Request(
         cfg.openai_base_url.rstrip("/") + "/chat/completions",
@@ -166,11 +170,14 @@ def _post_stream(cfg, body: dict):
     try:
         with urllib.request.urlopen(req, timeout=_REQUEST_TIMEOUT_SECONDS) as resp:
             parts: list[str] = []
+            raw_lines: list[str] = []
             for raw in resp:                       # iterate SSE lines as they arrive
                 if time.monotonic() >= deadline:
                     return None, "request timed out after 60s"
                 line = raw.decode("utf-8", "replace").strip()
                 if not line or not line.startswith("data:"):
+                    if line:
+                        raw_lines.append(line)
                     continue
                 payload = line[len("data:"):].strip()
                 if payload == "[DONE]":
@@ -185,7 +192,31 @@ def _post_stream(cfg, body: dict):
                     piece = (choice.get("message") or {}).get("content")
                 if piece:
                     parts.append(piece)
-            return "".join(parts), None
+            text = "".join(parts)
+            if text:
+                return text, None
+
+            # Some OpenAI-compatible gateways ignore stream=true and return one
+            # ordinary JSON completion instead of SSE data lines.
+            raw_body = "\n".join(raw_lines).strip()
+            if raw_body:
+                try:
+                    obj = json.loads(raw_body)
+                except json.JSONDecodeError:
+                    return raw_body, None
+                choices = obj.get("choices") if isinstance(obj, dict) else None
+                if choices:
+                    choice = choices[0] or {}
+                    content = (choice.get("message") or {}).get("content")
+                    if content is None:
+                        content = (choice.get("delta") or {}).get("content")
+                    if isinstance(content, str):
+                        return content, None
+                # A few local gateways return the decision object directly.
+                if isinstance(obj, dict) and "action" in obj:
+                    return json.dumps(obj), None
+                return raw_body, None
+            return "", None
     except urllib.error.HTTPError as e:
         return None, f"HTTP {e.code}: {e.read().decode(errors='replace')[:200]}"
     except Exception as e:  # noqa: BLE001
@@ -307,11 +338,23 @@ def decide(
     }
 
     # Prefer strict JSON mode; if the gateway rejects response_format, retry without it.
-    text, err = _post_stream(cfg, {**body, "response_format": {"type": "json_object"}})
+    strict_body = {**body, "response_format": {"type": "json_object"}}
+    text, err = _post_stream(cfg, strict_body)
     if err and ("response_format" in err or "json" in err.lower()):
         text, err = _post_stream(cfg, body)
     if err:
         return None, err
+
+    # A successful HTTP response with no model content is usually a gateway
+    # hiccup. Retry once with the same streaming contract before surfacing an
+    # error; some providers reject stream=false outright.
+    if not (text or "").strip():
+        retry_text, retry_err = _post_stream(cfg, body)
+        if retry_err:
+            return None, retry_err
+        text = retry_text
+        if not (text or "").strip():
+            return None, "empty model response after retry"
 
     decision = _extract_json(text or "")
     if decision is None:

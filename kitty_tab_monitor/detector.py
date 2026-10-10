@@ -70,8 +70,11 @@ _DECISION_PATTERNS = [
 ]
 
 _PASSWORD_PATTERNS = [
-    re.compile(r"(?i)(password|passphrase|pin|otp|2fa|verification code|secret|token)\s*[:?]\s*$"),
-    re.compile(r"(?i)\benter\b.*\b(password|passphrase|pin)\b"),
+    re.compile(
+        r"(?i)(password|passphrase|pin|otp|2fa|verification code|pairing code|"
+        r"secret|token)\s*[:?]\s*$"
+    ),
+    re.compile(r"(?i)\benter\b.*\b(password|passphrase|pin|pairing code)\b"),
     re.compile(r"(?:密码|密碼|口令|验证码|驗證碼|动态码|動態碼)\s*[:：?？]\s*$"),
     re.compile(r"(?:请输入|請輸入|输入|輸入).*(?:密码|密碼|口令|验证码|驗證碼)"),
     re.compile(
