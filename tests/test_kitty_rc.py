@@ -159,6 +159,20 @@ class KittyRCTests(unittest.TestCase):
         )
 
     @patch("kitty_tab_monitor.kitty_rc.subprocess.run")
+    def test_preserves_physical_rows_for_tmux_input_cursor(self, run):
+        run.return_value = SimpleNamespace(
+            returncode=0,
+            stdout=("long output\rwrapped continuation\r\n\u203a ask anything\n"
+                    "\x1b[3;3H").encode(),
+            stderr=b"",
+        )
+        text, cursor = KittyRC(socket="unix:/tmp/kitty-123").get_text_with_cursor(
+            17, preserve_wrapped_lines=True)
+        self.assertEqual(text.splitlines(), ["long output", "wrapped continuation", "\u203a ask anything"])
+        self.assertEqual(cursor, (3, 3))
+        self.assertIn("--add-wrap-markers", run.call_args.args[0])
+
+    @patch("kitty_tab_monitor.kitty_rc.subprocess.run")
     def test_send_text_targets_exact_window_without_focusing(self, run):
         run.return_value = SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
 

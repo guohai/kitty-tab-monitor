@@ -153,12 +153,15 @@ class KittyRC:
         return r.stdout.decode(errors="replace")
 
     def get_text_with_cursor(
-        self, window_id: int, extent: str = "screen"
+        self, window_id: int, extent: str = "screen", preserve_wrapped_lines: bool = False
     ) -> tuple[str, tuple[int, int] | None]:
-        r = self._run([
+        arguments = [
             "get-text", "--match", f"id:{window_id}", "--extent", extent,
             "--add-cursor",
-        ])
+        ]
+        if preserve_wrapped_lines:
+            arguments.append("--add-wrap-markers")
+        r = self._run(arguments)
         if r.returncode != 0:
             detail = r.stderr.decode(errors="replace").strip()
             if not detail:
@@ -173,12 +176,24 @@ class KittyRC:
         if cursor_matches:
             row, column = cursor_matches[-1].groups()
             cursor = (int(row), int(column))
-        return _ANSI_CSI.sub("", raw), cursor
+        text = _ANSI_CSI.sub("", raw)
+        if preserve_wrapped_lines:
+            # Cursor rows refer to physical screen rows, not joined soft wraps.
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+        return text, cursor
 
     def send_text(self, window_id: int, text: str) -> bool:
         # --stdin sends the exact bytes, so nothing in `text` is treated as an escape.
         r = self._run(["send-text", "--match", f"id:{window_id}", "--stdin"],
                       input_bytes=text.encode())
+        return r.returncode == 0
+
+    def paste_text(self, window_id: int, text: str) -> bool:
+        """Paste literal text without submitting it or changing focus."""
+        r = self._run([
+            "send-text", "--match", f"id:{window_id}",
+            "--bracketed-paste=auto", "--stdin",
+        ], input_bytes=text.encode())
         return r.returncode == 0
 
     def send_key(self, window_id: int, key: str) -> bool:
@@ -205,6 +220,7 @@ def iter_windows(ls_data: list):
                     "window_id": w.get("id"),
                     "window_title": w.get("title", "") or "",
                     "foreground_processes": w.get("foreground_processes") or [],
+                    "user_vars": w.get("user_vars") or {},
                     "session_type": "remote" if is_remote_session(w) else "local",
                     "cwd": cwd,
                     "workspace": _workspace_for_cwd(cwd),

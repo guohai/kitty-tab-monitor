@@ -142,6 +142,90 @@ the workspace, reboot/shutdown the host, or perform system-wide destructive oper
 left untouched for human review. The workspace is the nearest Git root above the tab's
 current directory, or the current directory when it is not in a repo.
 
+## Clipboard Files And Images To An Agent
+
+`copy_clipboard_to_agent.py` is an independent, on-demand command. It needs no
+LLM key and works without the approval monitor running. A kitty-native shortcut
+uploads files copied in Finder to the originating pane's SSH server, preserving
+their names and contents. It supports any regular file, including TXT, PDF,
+HTML, source code, audio, and archives, and accepts multiple copied files:
+
+```text
+/tmp/ktm_coding_agent/file-<unique-id>/original-name.pdf
+```
+
+When the clipboard contains image content instead of copied files, it captures
+the image with `clip2png` and uses the existing snapshot layout:
+
+```text
+/tmp/ktm_coding_agent/image-<unique-id>/snapshot.png
+```
+
+On a local agent pane, it saves the files under the same local root instead.
+Your clipboard is preserved. Remote uploads use a separate SSH connection and
+the same SSH alias, user, key, and port as the terminal connection. Existing mosh
+tabs with labels such as `-# Genie |` are supported; their UDP port is never used
+as an SSH port.
+
+Mosh-client labels retain the host but may omit custom SSH options used at
+connection time. Keep those options in the SSH alias configuration, or set the
+explicit host/port overrides described below.
+
+Install the default **Ctrl+Option+Cmd+V** shortcut on macOS:
+
+```sh
+python3 scripts/install_clipboard_shortcut.py
+```
+
+The installer backs up `kitty.conf` and adds one managed keybinding block. Reload
+kitty configuration with **Ctrl+Cmd+,**. You can change the key with
+`--hotkey ctrl+alt+cmd+i` or set the capture executable with
+`--clip2png /absolute/path/to/clip2png`. The shortcut starts the helper in the
+background without changing focus or opening a terminal window.
+
+To use it, select one or more files in Finder and press **Cmd+C**, or copy image
+content. Focus the agent's text input and press the shortcut. Wait for the
+remote paths to appear, add your question, and press Enter yourself. Paths with
+spaces or shell metacharacters are quoted; multiple paths are pasted together
+without newline or Enter. Copied files take priority over any image preview.
+Plain clipboard text (even a filesystem path) is not treated as a file.
+Folders and other non-regular files are rejected; zip a folder first. Filenames
+with control characters are rejected to keep the pasted paths safe. Files are
+transferred unchanged, but the agent needs suitable tools to analyze their format.
+macOS notifications report completion or errors. Details are saved in
+`~/.local/share/kitty-tab-monitor/clipboard-upload.log`. A connection or input
+change during upload leaves the file uploaded but skips the paste; its path is
+included in the notification and log. Keep the intended remote tmux pane on the
+same input while transferring. The helper compares the visible input frame;
+it does not track remote tmux pane IDs or paths inside containers.
+
+When an SSH destination cannot be recovered from process metadata, explicitly
+associate that kitty pane with an SSH alias (run locally for that window ID):
+
+```sh
+kitty @ set-user-vars --match id:7 ktm_ssh_host=Genie
+# Optional for connections using a port outside the alias configuration:
+kitty @ set-user-vars --match id:7 ktm_ssh_port=2222
+# Clear the override after disconnecting or changing hosts:
+kitty @ set-user-vars --match id:7 ktm_ssh_host ktm_ssh_port
+```
+
+To upload any existing file without pasting anything, useful for diagnostics
+(repeat `--file` to upload multiple files):
+
+```sh
+python3 scripts/copy_clipboard_to_agent.py --window-id 7 --file /tmp/report.pdf --no-paste
+```
+
+The command uses `KITTY_LISTEN_ON` / `KTM_SOCKET` or discovers a single owned
+Unix socket. SSH authentication must already work without prompting. Each
+upload directory is private (0700), its file is 0600, and incomplete transfers
+are not published under the final filename. Nothing is pasted unless every
+selected file uploads successfully; an error reports paths already uploaded.
+Each file transfer has a five-minute timeout. Local capture files are cleaned up after
+the transfer. Uploaded files remain available for the agent; this command does
+not automatically delete earlier snapshots.
+
 ## Requirements
 
 - kitty with remote control enabled (see `install.sh`)

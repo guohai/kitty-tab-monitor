@@ -1,0 +1,554 @@
+import importlib.util
+import base64
+import hashlib
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import quote
+from unittest.mock import Mock, patch
+
+from kitty_tab_monitor.clipboard_upload import (
+    Destination, PartialUploadError, REMOTE_ROOT, _ssh_destination, build_parser,
+    capture_png, clipboard_files, input_identity, remote_upload_command,
+    resolve_destination, upload_file, upload_png, upload_to_window,
+)
+from kitty_tab_monitor.kitty_rc import KittyRC
+
+
+def remote_window(*command):
+    return {"foreground_processes": [{"pid": 1200, "cmdline": list(command)}]}
+
+
+class DestinationTests(unittest.TestCase):
+    def test_current_mosh_labels_resolve_without_using_udp_port(self):
+        for host in ("Genie", "Ezra", "Mokchy", "Volumetric"):
+            with self.subTest(host=host):
+                destination = resolve_destination(remote_window(
+                    "/opt/homebrew/bin/mosh-client", f"-# {host} |", "192.0.2.1", "60013"))
+                self.assertEqual(destination, Destination(host))
+
+    def test_ssh_preserves_connection_options_but_not_remote_command(self):
+        destination = _ssh_destination([
+            "-t", "-p2222", "-i", "/tmp/test key", "-J", "jump",
+            "-o", "User=test", "-L", "9000:localhost:9000", "test@host", "tmux", "attach",
+        ])
+        self.assertEqual(destination, Destination("test@host", (
+            "-p", "2222", "-i", "/tmp/test key", "-J", "jump", "-o", "User=test")))
+
+    def test_explicit_metadata_takes_precedence(self):
+        window = remote_window("mosh-client", "-# OldHost |", "192.0.2.1", "60013")
+        window["user_vars"] = {"ktm_ssh_host": "user@CorrectHost", "ktm_ssh_port": "2222"}
+        self.assertEqual(resolve_destination(window), Destination("user@CorrectHost", ("-p", "2222")))
+
+    def test_mosh_startup_distinguishes_udp_and_custom_ssh_ports(self):
+        destination = resolve_destination(remote_window(
+            "mosh", "--port", "60013", "--ssh=ssh -p 2222 -i /tmp/test-key", "user@Genie", "tmux", "attach"))
+        self.assertEqual(destination, Destination("user@Genie", ("-p", "2222", "-i", "/tmp/test-key")))
+
+    def test_ambiguous_or_missing_mosh_destination_requires_override(self):
+        windows = [remote_window("mosh-client", "192.0.2.1", "60013"), {
+            "foreground_processes": [
+                {"cmdline": ["ssh", "HostA"]}, {"cmdline": ["ssh", "HostB"]},
+            ]}]
+        for window in windows:
+            with self.subTest(window=window), self.assertRaisesRegex(ValueError, "ktm_ssh_host"):
+                resolve_destination(window)
+
+    def test_shell_metacharacters_cannot_become_destinations(self):
+        for host in ("-oProxyCommand=bad", "Host;bad", "$(bad)", "Host\nother"):
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                resolve_destination({"user_vars": {"ktm_ssh_host": host}})
+
+
+class ClipboardFilesTests(unittest.TestCase):
+    @patch("kitty_tab_monitor.clipboard_upload.sys.platform", "darwin")
+    @patch("kitty_tab_monitor.clipboard_upload._run")
+    def test_file_urls_decode_spaces_unicode_and_multiple_files(self, run):
+        paths = ["/tmp/report final.pdf", "/tmp/r\u00e9sum\u00e9.html", "/tmp/file#name.txt"]
+        run.return_value = json.dumps(["file://" + quote(path) for path in paths]).encode()
+        self.assertEqual(clipboard_files(), [Path(path) for path in paths])
+        self.assertEqual(run.call_args.args[0][:3], ["/usr/bin/osascript", "-l", "JavaScript"])
+        self.assertIn("public.file-url", run.call_args.args[0][-1])
+        self.assertIn("NSFilenamesPboardType", run.call_args.args[0][-1])
+        self.assertNotIn("public.utf8-plain-text", run.call_args.args[0][-1])
+
+    @patch("kitty_tab_monitor.clipboard_upload.sys.platform", "darwin")
+    @patch("kitty_tab_monitor.clipboard_upload._run")
+    def test_duplicate_file_urls_are_uploaded_once(self, run):
+        run.return_value = b'["file:///tmp/test.txt", "file://localhost/tmp/test.txt"]'
+        self.assertEqual(clipboard_files(), [Path("/tmp/test.txt")])
+
+    @patch("kitty_tab_monitor.clipboard_upload.sys.platform", "darwin")
+    @patch("kitty_tab_monitor.clipboard_upload._run")
+    def test_empty_file_clipboard_allows_image_fallback(self, run):
+        run.return_value = b"[]\n"
+        self.assertEqual(clipboard_files(), [])
+
+    @patch("kitty_tab_monitor.clipboard_upload.sys.platform", "darwin")
+    @patch("kitty_tab_monitor.clipboard_upload._run")
+    def test_invalid_clipboard_references_fail_closed(self, run):
+        outputs = [b"invalid", b"{}", b"[null]", b'["https://host/file"]',
+                   b'["file://other-host/tmp/file"]', b'["file:relative.txt"]',
+                   b'["file:///tmp/test?query"]']
+        for output in outputs:
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                run.return_value = output
+                clipboard_files()
+
+    @patch("kitty_tab_monitor.clipboard_upload.sys.platform", "linux")
+    @patch("kitty_tab_monitor.clipboard_upload._run")
+    def test_other_platforms_do_not_run_macos_reader(self, run):
+        self.assertEqual(clipboard_files(), [])
+        run.assert_not_called()
+
+
+class UploadTests(unittest.TestCase):
+    def setUp(self):
+        reader = patch("kitty_tab_monitor.clipboard_upload.clipboard_files", return_value=[])
+        self.clipboard_files = reader.start()
+        self.addCleanup(reader.stop)
+
+    def test_remote_protocol_verifies_complete_write_and_private_permissions(self):
+        # Execute the actual upload shell protocol in an isolated local directory.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = str(Path(temporary) / "uploads")
+            with patch("kitty_tab_monitor.clipboard_upload.REMOTE_ROOT", root):
+                result = subprocess.run(["sh", "-c", remote_upload_command(8)],
+                                        input=b"PNG test", capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            path = Path(result.stdout.decode().strip())
+            self.assertEqual(path.name, "snapshot.png")
+            self.assertEqual(path.read_bytes(), b"PNG test")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_remote_protocol_does_not_publish_partial_upload(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = str(Path(temporary) / "uploads")
+            with patch("kitty_tab_monitor.clipboard_upload.REMOTE_ROOT", root):
+                result = subprocess.run(["sh", "-c", remote_upload_command(100)],
+                                        input=b"short", capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list(Path(root).glob("*/snapshot.png")), [])
+
+    def test_arbitrary_files_preserve_names_contents_and_permissions(self):
+        names = ["notes.txt", "report.pdf", "page.html", "archive.zip", "empty.bin",
+                 "report final.pdf", "r\u00e9sum\u00e9.txt", "$(touch injected); 'quote'.txt",
+                 "-leading-dash.txt", "trailing space "]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = str(Path(temporary) / "uploads")
+            for filename in names:
+                payload = b"" if filename == "empty.bin" else b"\x00\xff\x01binary\r\ncontents"
+                with self.subTest(filename=filename), patch("kitty_tab_monitor.clipboard_upload.REMOTE_ROOT", root):
+                    result = subprocess.run(["sh", "-c", remote_upload_command(len(payload), filename, "file-")],
+                                            input=payload, capture_output=True, cwd=temporary)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                path = Path(result.stdout.decode().rstrip("\n"))
+                self.assertEqual(path.name, filename)
+                self.assertEqual(path.read_bytes(), payload)
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(len(list(path.parent.iterdir())), 1)
+            self.assertFalse((Path(temporary) / "injected").exists())
+
+    def test_partial_generic_upload_is_not_published(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = str(Path(temporary) / "uploads")
+            with patch("kitty_tab_monitor.clipboard_upload.REMOTE_ROOT", root):
+                result = subprocess.run(["sh", "-c", remote_upload_command(100, "report.pdf", "file-")],
+                                        input=b"short", capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list(Path(root).glob("*/report.pdf")), [])
+
+    def test_unsafe_filename_or_layout_is_rejected(self):
+        for name in ("", ".", "..", "../escape", "name\nline", "name\rline", "name\x1bescape", "name\x00null"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                remote_upload_command(1, name, "file-")
+        with self.assertRaises(ValueError):
+            remote_upload_command(1, "file.txt", "../escape")
+
+    def test_symlink_upload_root_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "uploads"
+            root.symlink_to(temporary, target_is_directory=True)
+            with patch("kitty_tab_monitor.clipboard_upload.REMOTE_ROOT", str(root)):
+                result = subprocess.run(["sh", "-c", remote_upload_command(3)],
+                                        input=b"abc", capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list(Path(temporary).glob("*/snapshot.png")), [])
+
+    @patch("kitty_tab_monitor.clipboard_upload._run")
+    def test_ssh_uses_batch_auth_and_stdin_upload(self, run):
+        run.return_value = b"login banner\n/tmp/ktm_coding_agent/image-ab1234/snapshot.png\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / "snapshot.png"
+            image.write_bytes(b"test")
+            path = upload_png(image, Destination("Genie"))
+        self.assertEqual(path, "/tmp/ktm_coding_agent/image-ab1234/snapshot.png")
+        command = run.call_args.args[0]
+        self.assertIn("BatchMode=yes", command)
+        self.assertIn("ConnectTimeout=10", command)
+        self.assertEqual(command[-2], "Genie")
+        self.assertIn("stdin", run.call_args.kwargs)
+
+    def test_non_image_clipboard_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "source.txt"
+            source.write_text("not a PNG")
+            with self.assertRaisesRegex(ValueError, "PNG"):
+                capture_png(Path(temporary) / "snapshot.png", "clip2png", source)
+
+    @patch("kitty_tab_monitor.clipboard_upload._run")
+    def test_generic_ssh_upload_preserves_trailing_spaces_in_filename(self, run):
+        expected = REMOTE_ROOT + "/file-test/report final "
+        run.return_value = ("banner\n" + expected + "\n").encode()
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "report final "
+            source.write_bytes(b"\x00\xff")
+            self.assertEqual(upload_file(source, Destination("Genie")), expected)
+
+    @patch("kitty_tab_monitor.clipboard_upload._run")
+    def test_ssh_response_cannot_invent_different_filename(self, run):
+        run.return_value = (REMOTE_ROOT + "/file-test/other.txt\n").encode()
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "notes.txt"
+            source.write_bytes(b"text")
+            with self.assertRaisesRegex(RuntimeError, "expected file path"):
+                upload_file(source, Destination("Genie"))
+
+    def test_menu_and_missing_cursor_are_not_text_inputs(self):
+        for text, cursor in (("\u276f 1. Yes", (1, 3)), ("password:", (1, 10)), ("\u276f", None)):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                input_identity(text, cursor)
+
+    def make_rc(self):
+        rc = Mock()
+        listing = [{"tabs": [{"windows": [{
+            "id": 7, **remote_window("mosh-client", "-# Genie |", "192.0.2.1", "60013"),
+        }]}]}]
+        rc.ls.return_value = listing
+        rc.get_text_with_cursor.return_value = ("agent output\n\u276f \nmanual mode on", (2, 3))
+        rc.paste_text.return_value = True
+        return rc
+
+    @patch("kitty_tab_monitor.clipboard_upload.upload_png", return_value=REMOTE_ROOT + "/image-test/snapshot.png")
+    @patch("kitty_tab_monitor.clipboard_upload.capture_png", side_effect=lambda output, clip: output.write_bytes(b"PNG test"))
+    def test_pastes_only_path_into_original_window_without_enter(self, _capture, _upload):
+        rc = self.make_rc()
+        result = upload_to_window(rc, 7, "clip2png")
+        self.assertTrue(result["pasted"])
+        rc.paste_text.assert_called_once_with(7, REMOTE_ROOT + "/image-test/snapshot.png ")
+        rc.send_key.assert_not_called()
+        self.assertTrue(all(call.kwargs.get("preserve_wrapped_lines")
+                            for call in rc.get_text_with_cursor.call_args_list))
+
+    @patch("kitty_tab_monitor.clipboard_upload.upload_png", return_value=REMOTE_ROOT + "/image-test/snapshot.png")
+    @patch("kitty_tab_monitor.clipboard_upload.capture_png", side_effect=lambda output, clip: output.write_bytes(b"PNG test"))
+    def test_changed_tmux_input_retains_upload_without_pasting(self, _capture, _upload):
+        rc = self.make_rc()
+        rc.get_text_with_cursor.side_effect = [
+            ("agent output\n\u276f \nmanual mode on", (2, 3)),
+            ("other pane\n\u276f \nmanual mode on", (2, 3)),
+        ]
+        result = upload_to_window(rc, 7, "clip2png")
+        self.assertFalse(result["pasted"])
+        self.assertIn("changed", result["reason"])
+        rc.paste_text.assert_not_called()
+
+    @patch("kitty_tab_monitor.clipboard_upload.upload_png", side_effect=RuntimeError("SSH unavailable"))
+    @patch("kitty_tab_monitor.clipboard_upload.capture_png", side_effect=lambda output, clip: output.write_bytes(b"PNG test"))
+    def test_failed_upload_never_pastes(self, _capture, _upload):
+        rc = self.make_rc()
+        with self.assertRaisesRegex(RuntimeError, "SSH unavailable"):
+            upload_to_window(rc, 7, "clip2png")
+        rc.paste_text.assert_not_called()
+
+    @patch("kitty_tab_monitor.clipboard_upload.upload_file")
+    @patch("kitty_tab_monitor.clipboard_upload.capture_png")
+    def test_finder_files_take_priority_over_image_preview(self, capture, upload):
+        with tempfile.TemporaryDirectory() as temporary:
+            files = [Path(temporary) / "notes.txt", Path(temporary) / "report final.pdf"]
+            for file in files:
+                file.write_bytes(b"arbitrary bytes")
+            self.clipboard_files.return_value = files
+            paths = [REMOTE_ROOT + "/file-first/notes.txt", REMOTE_ROOT + "/file-second/report final.pdf"]
+            upload.side_effect = paths
+            rc = self.make_rc()
+            result = upload_to_window(rc, 7, "clip2png")
+        self.assertEqual(result["paths"], paths)
+        self.assertEqual(result["path"], paths[0])
+        self.assertTrue(result["pasted"])
+        self.assertEqual([call.args[0] for call in upload.call_args_list], files)
+        rc.paste_text.assert_called_once_with(7, " ".join(shlex.quote(path) for path in paths) + " ")
+        rc.send_key.assert_not_called()
+        capture.assert_not_called()
+
+    @patch("kitty_tab_monitor.clipboard_upload.upload_file", return_value=REMOTE_ROOT + "/file-test/page.html")
+    @patch("kitty_tab_monitor.clipboard_upload.capture_png")
+    def test_explicit_file_bypasses_clipboard_and_png_validation(self, capture, upload):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "page.html"
+            source.write_text("<html>test</html>")
+            result = upload_to_window(self.make_rc(), 7, "clip2png", source, paste=False)
+        self.assertFalse(result["pasted"])
+        self.assertEqual(result["paths"], [REMOTE_ROOT + "/file-test/page.html"])
+        self.clipboard_files.assert_not_called()
+        capture.assert_not_called()
+
+    @patch("kitty_tab_monitor.clipboard_upload.upload_file")
+    @patch("kitty_tab_monitor.clipboard_upload.capture_png")
+    def test_missing_file_or_folder_never_falls_back_to_preview(self, capture, upload):
+        with tempfile.TemporaryDirectory() as temporary:
+            for file in (Path(temporary), Path(temporary) / "missing.txt"):
+                self.clipboard_files.return_value = [file]
+                rc = self.make_rc()
+                with self.subTest(file=file), self.assertRaises((ValueError, OSError)):
+                    upload_to_window(rc, 7, "clip2png")
+                rc.paste_text.assert_not_called()
+        capture.assert_not_called()
+        upload.assert_not_called()
+
+    @patch("kitty_tab_monitor.clipboard_upload.upload_file")
+    def test_partial_multi_file_failure_reports_paths_without_pasting(self, upload):
+        path = REMOTE_ROOT + "/file-test/first.txt"
+        upload.side_effect = [path, RuntimeError("SSH unavailable")]
+        with tempfile.TemporaryDirectory() as temporary:
+            files = [Path(temporary) / "first.txt", Path(temporary) / "second.txt"]
+            for file in files:
+                file.write_text("test")
+            rc = self.make_rc()
+            with self.assertRaises(PartialUploadError) as caught:
+                upload_to_window(rc, 7, "clip2png", files)
+        self.assertEqual(caught.exception.paths, [path])
+        rc.paste_text.assert_not_called()
+
+    def test_local_generic_file_keeps_name_bytes_and_private_permissions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "report final.pdf"
+            payload = b"\x00\xffbinary contents"
+            source.write_bytes(payload)
+            rc = self.make_rc()
+            rc.ls.return_value = [{"tabs": [{"windows": [{"id": 7}]}]}]
+            with patch("kitty_tab_monitor.clipboard_upload.REMOTE_ROOT", str(Path(temporary) / "uploads")):
+                result = upload_to_window(rc, 7, "clip2png", source)
+            uploaded = Path(result["path"])
+            self.assertEqual(uploaded.name, source.name)
+            self.assertEqual(uploaded.read_bytes(), payload)
+            self.assertEqual(uploaded.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(uploaded.parent.stat().st_mode & 0o777, 0o700)
+            rc.paste_text.assert_called_once_with(7, shlex.quote(str(uploaded)) + " ")
+            self.assertEqual(source.read_bytes(), payload)
+
+    def test_cli_accepts_multiple_files_of_any_type(self):
+        args = build_parser().parse_args(["--file", "/tmp/report.pdf", "--file", "/tmp/page.html"])
+        self.assertEqual(args.file, [Path("/tmp/report.pdf"), Path("/tmp/page.html")])
+
+    @patch("kitty_tab_monitor.kitty_rc.subprocess.run")
+    def test_paste_transport_uses_bracketed_literal_stdin(self, run):
+        run.return_value = SimpleNamespace(returncode=0)
+        KittyRC(socket="unix:/tmp/kitty-test").paste_text(7, "/tmp/snapshot.png ")
+        self.assertIn("--bracketed-paste=auto", run.call_args.args[0])
+        self.assertIn("id:7", run.call_args.args[0])
+        self.assertEqual(run.call_args.kwargs["input"], b"/tmp/snapshot.png ")
+
+
+class InstallerTests(unittest.TestCase):
+    def test_install_is_idempotent_and_preserves_other_settings(self):
+        path = Path(__file__).resolve().parents[1] / "scripts/install_clipboard_shortcut.py"
+        spec = importlib.util.spec_from_file_location("clipboard_installer", str(path))
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        original = "font_size 14\nmap cmd+t new_tab\n"
+        block = installer.configuration_block(Path("/tmp/repo space"), "ctrl+alt+cmd+v",
+                                              "/usr/bin/python3", "/path/kitty", "/path/clip2png")
+        updated = installer.update_configuration(original, block)
+        self.assertIn(original, updated)
+        self.assertEqual(updated, installer.update_configuration(updated, block))
+
+    def test_native_kitten_works_without_file_global(self):
+        path = Path(__file__).resolve().parents[1] / "kittens/copy_clipboard_to_agent.py"
+        namespace = {"__name__": "test_kitten"}
+        handler_module = SimpleNamespace(result_handler=lambda **kwargs: lambda function: function)
+        with patch.dict(sys.modules, {"kittens.tui.handler": handler_module}):
+            exec(compile(path.read_text(), str(path), "exec"), namespace)
+        boss = Mock()
+        boss.window_id_map = {7: object()}
+        namespace["handle_result"]([str(path), "/usr/bin/python3"], None, 7, boss)
+        command = boss.call_remote_control.call_args.args[1]
+        self.assertIn("--type=background", command)
+        self.assertIn("--source-window=id:7", command)
+        self.assertIn(str(path.parents[1] / "scripts/copy_clipboard_to_agent.py"), command)
+
+
+class MonitorCompatibilityTests(unittest.TestCase):
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_monitor_does_not_submit_a_pasted_snapshot_path(self, decide):
+        from kitty_tab_monitor.config import Config
+        from kitty_tab_monitor.monitor import Monitor
+        monitor = Monitor(Config(stable_polls=2), lambda message: None)
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = [{"tabs": [{"windows": [{"id": 7}]}]}]
+        inputs = [REMOTE_ROOT + "/image-test/snapshot.png ",
+                  shlex.quote(REMOTE_ROOT + "/file-test/report final.pdf") + " ",
+                  REMOTE_ROOT + "/file-first/notes.txt " + shlex.quote(REMOTE_ROOT + "/file-second/report final.pdf") + " "]
+        for text in inputs:
+            screen = "Good?\n\u273b Worked for 5s - done\n\u276f " + text + "\nmanual mode on"
+            monitor.rc.get_text.return_value = screen
+            monitor.rc.get_text_with_cursor.return_value = (screen, (3, len(text) + 3))
+            monitor.tick()
+            monitor.tick()
+        decide.assert_not_called()
+        monitor.rc.send_text.assert_not_called()
+        monitor.rc.send_key.assert_not_called()
+
+
+@unittest.skipUnless(sys.platform == "darwin" and os.environ.get("KTM_CLIPBOARD_MACOS_TEST"),
+                     "opt-in native macOS clipboard test")
+class NativeClipboardTests(unittest.TestCase):
+    def test_modern_and_legacy_file_references_without_touching_system_clipboard(self):
+        from kitty_tab_monitor.clipboard_upload import _CLIPBOARD_FILES_SCRIPT, _run
+        board_name = "org.kitty-tab-monitor.test." + uuid.uuid4().hex
+        script = _CLIPBOARD_FILES_SCRIPT.replace(
+            "$.NSPasteboard.generalPasteboard",
+            "$.NSPasteboard.pasteboardWithName(" + json.dumps(board_name) + ")")
+        with tempfile.TemporaryDirectory() as temporary:
+            files = [Path(temporary) / "notes.txt", Path(temporary) / "r\u00e9sum\u00e9 final.pdf"]
+            for file in files:
+                file.write_bytes(b"synthetic clipboard fixture")
+            setup = """
+ObjC.import('AppKit');
+ObjC.import('Foundation');
+function run(argv) {
+    var board = $.NSPasteboard.pasteboardWithName(argv[0]);
+    board.clearContents;
+    var objects = $.NSMutableArray.alloc.init;
+    for (var i = 2; i < argv.length; i++) {
+        objects.addObject(argv[1] === 'modern' ? $.NSURL.fileURLWithPath(argv[i]) : $(argv[i]));
+    }
+    if (argv[1] === 'modern') {
+        if (!board.writeObjects(objects)) throw new Error('could not write file URLs');
+    } else {
+        board.declareTypesOwner($.NSArray.arrayWithObject('NSFilenamesPboardType'), null);
+        if (!board.setPropertyListForType(objects, 'NSFilenamesPboardType')) {
+            throw new Error('could not write legacy files');
+        }
+    }
+    return 'ok';
+}
+"""
+            try:
+                for mode in ("modern", "legacy"):
+                    with self.subTest(mode=mode):
+                        _run(["/usr/bin/osascript", "-l", "JavaScript", "-e", setup,
+                              board_name, mode, *[str(file) for file in files]], timeout=15)
+                        with patch("kitty_tab_monitor.clipboard_upload._CLIPBOARD_FILES_SCRIPT", script):
+                            copied = clipboard_files()
+                        self.assertEqual(len(copied), len(files))
+                        # macOS file URLs can use decomposed Unicode filenames.
+                        self.assertTrue(all(a.samefile(b) for a, b in zip(copied, files)))
+            finally:
+                _run(["/usr/bin/osascript", "-l", "JavaScript", "-e",
+                      "ObjC.import('AppKit'); function run(argv) { "
+                      "$.NSPasteboard.pasteboardWithName(argv[0]).releaseGlobally; }", board_name], timeout=15)
+
+
+@unittest.skipUnless(os.environ.get("KTM_CLIPBOARD_LIVE_TEST"), "opt-in live SSH test")
+class LiveUploadTests(unittest.TestCase):
+    def test_native_kitten_launches_background_uploader(self):
+        from kitty_tab_monitor.clipboard_upload import find_window
+        rc = KittyRC()
+        window_id = int(os.environ.get("KTM_CLIPBOARD_TEST_WINDOWS", "2,5").split(",")[0])
+        log = Path.home() / ".local/share/kitty-tab-monitor/clipboard-upload.log"
+        position = log.stat().st_size if log.exists() else 0
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "snapshot.png"
+            source.write_bytes(base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWQAAAABJRU5ErkJggg=="))
+            root = Path(__file__).resolve().parents[1]
+            response = rc._run([
+                "kitten", "--match", f"id:{window_id}",
+                str(root / "kittens/copy_clipboard_to_agent.py"),
+                os.path.realpath(os.sys.executable), "--kitty-bin", rc.kitty,
+                "--file", str(source), "--no-paste",
+            ])
+            self.assertEqual(response.returncode, 0, response.stderr)
+            deadline = time.monotonic() + 75
+            result = None
+            while time.monotonic() < deadline:
+                if log.exists():
+                    with log.open() as stream:
+                        stream.seek(position)
+                        lines = stream.read().splitlines()
+                    if lines:
+                        result = json.loads(lines[-1].split(" ", 1)[1])
+                        break
+                time.sleep(0.2)
+            self.assertIsNotNone(result, "native kitten did not complete its background upload")
+            self.assertNotIn("error", result)
+            self.assertFalse(result["pasted"])
+            self.assertEqual(result["host"], resolve_destination(find_window(rc, window_id)).host)
+            print("Verified native kitty background launch: " + result["path"], flush=True)
+
+    def test_upload_generated_png_and_verify_remote_bytes(self):
+        from kitty_tab_monitor.clipboard_upload import _run, find_window
+        payload = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWQAAAABJRU5ErkJggg==")
+        rc = KittyRC()
+        windows = [int(value) for value in os.environ.get("KTM_CLIPBOARD_TEST_WINDOWS", "2,5").split(",")]
+        for window_id in windows:
+            with self.subTest(window_id=window_id), tempfile.TemporaryDirectory() as temporary:
+                source = Path(temporary) / "snapshot.png"
+                source.write_bytes(payload)
+                result = upload_to_window(rc, window_id, "unused", source, paste=False)
+                destination = resolve_destination(find_window(rc, window_id))
+                digest = _run(["ssh", "-T", *destination.options, "-o", "BatchMode=yes",
+                               "-o", "ConnectTimeout=10", "--", destination.host,
+                               "sha256sum " + result["path"]], timeout=20).decode().splitlines()[-1].split()[0]
+                self.assertEqual(digest, hashlib.sha256(payload).hexdigest())
+                self.assertFalse(result["pasted"])
+                print("Verified upload to " + result["host"] + ": " + result["path"], flush=True)
+
+    def test_upload_arbitrary_files_and_verify_remote_bytes(self):
+        from kitty_tab_monitor.clipboard_upload import _run, find_window
+        fixtures = [
+            ("notes.txt", b"Synthetic text upload\n"),
+            ("report final.pdf", b"%PDF-1.4\nsynthetic transfer fixture\n"),
+            ("page.html", b"<html><body>Upload test</body></html>"),
+            ("r\u00e9sum\u00e9.bin", b"\x00\xff\x01binary\r\n"),
+            ("empty.dat", b""),
+        ]
+        rc = KittyRC()
+        windows = [int(value) for value in os.environ.get("KTM_CLIPBOARD_TEST_WINDOWS", "2,5").split(",")]
+        with tempfile.TemporaryDirectory() as temporary:
+            files = []
+            for filename, payload in fixtures:
+                source = Path(temporary) / filename
+                source.write_bytes(payload)
+                files.append(source)
+            for window_id in windows:
+                with self.subTest(window_id=window_id):
+                    result = upload_to_window(rc, window_id, "unused", files, paste=False)
+                    destination = resolve_destination(find_window(rc, window_id))
+                    self.assertFalse(result["pasted"])
+                    self.assertEqual(len(result["paths"]), len(fixtures))
+                    for path, (filename, payload) in zip(result["paths"], fixtures):
+                        self.assertEqual(Path(path).name, filename)
+                        output = _run(["ssh", "-T", *destination.options, "-o", "BatchMode=yes",
+                                       "-o", "ConnectTimeout=10", "--", destination.host,
+                                       "sha256sum -- " + shlex.quote(path)], timeout=20)
+                        digest = output.decode().splitlines()[-1].split()[0]
+                        self.assertEqual(digest, hashlib.sha256(payload).hexdigest())
+                    print("Verified five generic-file uploads to " + result["host"], flush=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
