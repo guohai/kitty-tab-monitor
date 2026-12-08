@@ -1,13 +1,13 @@
 # kitty-tab-monitor
 
-Watches every kitty tab, detects the ones that have **gone quiet while waiting for a
-decision** (a numbered menu, `y/n`, `continue?`, a trailing `?`), sends the last lines
-to an LLM, and then **types the LLM's answer + Enter directly into that window without
-changing your focused tab** — fully automatically.
+Automatically handles safe approval prompts across kitty tabs and lets you send
+copied files and images from your clipboard to a local or remote coding agent.
 
-Built for the case where you have several agents/CLIs running across tabs (e.g. Claude
-Code permission prompts, `apt` `[Y/n]`, interactive installers) and you don't want to
-babysit them.
+The monitor uses an LLM to evaluate paused prompts, such as Claude Code permission
+menus or `apt` confirmations, and sends the approved response to the waiting
+window without changing focus. The [clipboard shortcut](#clipboard-files-and-images-to-an-agent)
+saves files locally or uploads them over SSH, then pastes their paths into the
+agent's draft for you to submit.
 
 ```
 ❯ 1. Yes            <-  tab goes idle showing this
