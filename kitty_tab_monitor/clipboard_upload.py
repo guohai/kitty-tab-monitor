@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from .detector import looks_like_password, signature
 from .kitty_rc import KittyRC, iter_windows, is_remote_session
 
 REMOTE_ROOT = "/tmp/ktm_coding_agent"
@@ -23,6 +24,30 @@ _PNG_HEADER = b"\x89PNG\r\n\x1a\n"
 _HOST = re.compile(r"^(?:[\w.-]+@)?[\w.:[\]-]+$", re.ASCII)
 _PROMPT = re.compile(r"^[ \t]*[>\u276f\u203a\u25b6\u2794\u27a4][ \t]*(.*)$")
 _OPTION = re.compile(r"^\(?\d+[.)]\s+")
+_INPUT_FOOTER = re.compile(
+    r"(?i)^[ \t]*(?:"
+    r"[\u2500\u2501\u2550\u254c\u254d-]{3,}\s*$|"
+    r"\?\s+for shortcuts\b|"
+    r"(?:auto mode|manual mode|plan mode|accept edits)\s+on\b|"
+    r"\[(?:[^\]\r\n]+\]\s*\d+:\S|"
+    r"[^\]\r\n]+_\d+:\S+(?:\s+\d+:\S+)+)"
+    r")"
+)
+_ELAPSED = r"\d+[dhms](?:[ \t]*\d+[dhms])*"
+_WORKING_STATUS = re.compile(
+    r"(?i)^\s*(?:[\u2022\u25cf]\s+)?(?P<label>Working|Thinking)"
+    r"(?:\u2026|\.\.\.)?\s+\((?:" + _ELAPSED + r")"
+    r"(?:\s*[\u00b7\u2022]\s*esc to interrupt)?\)\s*$"
+)
+_CLAUDE_WORKING_STATUS = re.compile(
+    r"(?i)^\s*[\u25d0\u25d1\u25d2\u25d3\u2722\u2733\u2736\u273b\u273d*]\s+"
+    r"(?P<label>[^()]+?)(?:\u2026|\.\.\.)\s+\((?:" + _ELAPSED + r")"
+    r"(?P<detail>\s*\u00b7\s*[^()\r\n]+)?\)\s*$"
+)
+_THINKING_ELAPSED = re.compile(r"(?i)(\b(?:thought|thinking) for )" + _ELAPSED + r"\b")
+_TMUX_WORKING_TITLE_SPINNER = re.compile(
+    r'(?i)(?<=")[\u2800-\u28ff](?=[ \t]+[^"\r\n]*\bworking\s*\|)'
+)
 _SSH_VALUE_FLAGS = "pliFJo"
 _SSH_OPTIONS = {
     "hostname", "user", "port", "identityfile", "identitiesonly",
@@ -186,20 +211,88 @@ def find_window(rc: KittyRC, window_id: int) -> dict:
     raise ValueError(f"kitty window {window_id} no longer exists")
 
 
+def _connection_identity(window: dict) -> frozenset:
+    processes = []
+    for process in window.get("foreground_processes") or []:
+        arguments = process.get("cmdline") or []
+        if isinstance(arguments, str):
+            arguments = shlex.split(arguments)
+        processes.append((process.get("pid"), tuple(arguments)))
+    # Cwd and enumeration order are bookkeeping, not a new terminal session.
+    return frozenset(processes)
+
+
+def _input_frame_identity(line: str, footer: bool = False) -> str:
+    if _INPUT_FOOTER.match(line) and line.lstrip().startswith("["):
+        # Keep tmux session/window labels, including the active-window marker.
+        line = _TMUX_WORKING_TITLE_SPINNER.sub("<spinner>", line)
+        return re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", "<clock>", line)
+    activity = _WORKING_STATUS.fullmatch(line)
+    if activity:
+        return "<activity> " + activity.group("label").strip()
+    activity = _CLAUDE_WORKING_STATUS.fullmatch(line)
+    if activity:
+        detail = _THINKING_ELAPSED.sub(r"\1<elapsed>", activity.group("detail") or "")
+        return signature("<activity> " + activity.group("label").strip() + detail, 1)
+    if footer:
+        line = re.sub(r"(?i)\b\d+(?:\.\d+)?%\s+context\s+(?:left|used)\b",
+                      "<context>", line)
+    return signature(line, 1)
+
+
 def input_identity(text: str, cursor: tuple | None) -> tuple:
     if cursor is None:
         raise ValueError("kitty did not report the input cursor")
     row, column = cursor
-    lines = text.splitlines()
-    if not 1 <= row <= len(lines):
+    physical = text.splitlines(keepends=True)
+    lines = [line.rstrip("\r\n") for line in physical]
+    if not 1 <= row <= len(lines) or column < 1:
         raise ValueError("cannot identify the agent input line")
-    line = lines[row - 1]
-    match = _PROMPT.match(line)
-    if match is None or _OPTION.match(match.group(1)):
-        raise ValueError("focus the agent's text input, then try the shortcut again")
-    # Include the neighboring prompt frame so switching tmux panes or input modes
-    # during a transfer cannot silently redirect the paste.
-    return (tuple(lines[max(0, row - 2):row + 1]), column)
+    wraps = {index for index, line in enumerate(physical)
+             if line.endswith("\r")}
+    prompts = [(index, match) for index, line in enumerate(lines)
+               if (match := _PROMPT.match(line)) is not None]
+    footers = {index for index, line in enumerate(lines) if _INPUT_FOOTER.match(line)}
+    # Codex's model/status line precedes its shortcuts footer in one compact block.
+    for index in tuple(footers):
+        if lines[index].lstrip().startswith("?"):
+            while index > 0 and lines[index - 1].strip() and not _PROMPT.match(lines[index - 1]):
+                index -= 1
+            footers.add(index)
+    for start, match in prompts:
+        if start > row - 1 or _OPTION.match(match.group(1)) or looks_like_password(lines[start]):
+            continue
+        indent = len(lines[start]) - len(lines[start].lstrip(" \t"))
+        end = start + 1
+        while end < len(lines):
+            if end - 1 in wraps:
+                end += 1
+                continue
+            if end in footers or looks_like_password(lines[end]):
+                break
+            if lines[end].strip() and not lines[end].startswith(" " * (indent + 2)):
+                break
+            end += 1
+        if not start <= row - 1 < end:
+            continue
+        if any(index >= end for index, _match in prompts):
+            continue  # A newer input supersedes transcript prompts.
+        if row - 1 == start and column - 1 <= indent:
+            continue
+        # Normalize only the surrounding UI; never normalize the user's draft.
+        # Soft-wrap markers authorize unindented wrapped rows, not arbitrary output.
+        frame = []
+        if start:
+            before = start - 1
+            # A longer activity timer can wrap onto another physical row.
+            while before > 0 and before - 1 in wraps:
+                before -= 1
+            frame.append(_input_frame_identity("".join(lines[before:start])))
+        frame.extend(lines[start:end])
+        if end < len(lines):
+            frame.append(_input_frame_identity(lines[end], footer=end in footers))
+        return (tuple(frame), row - 1 - start, column)
+    raise ValueError("focus the agent's text input, then try the shortcut again")
 
 
 def _run(command: list, **kwargs):
@@ -335,9 +428,9 @@ def upload_to_window(rc: KittyRC, window_id: int, clip2png: str,
                      ssh: str = "ssh", host: str = "") -> dict:
     window = find_window(rc, window_id)
     destination = Destination(_checked_host(host)) if host else resolve_destination(window)
-    connection = window.get("foreground_processes") or []
+    connection = _connection_identity(window)
     initial_input = input_identity(*rc.get_text_with_cursor(
-        window_id, preserve_wrapped_lines=True)) if paste else None
+        window_id, preserve_wrapped_lines=True, preserve_wrap_markers=True)) if paste else None
     paths = []
     with tempfile.TemporaryDirectory(prefix="ktm-clipboard-") as temporary:
         if source is None:
@@ -373,11 +466,13 @@ def upload_to_window(rc: KittyRC, window_id: int, clip2png: str,
         try:
             current = find_window(rc, window_id)
             current_destination = Destination(_checked_host(host)) if host else resolve_destination(current)
-            if (current_destination != destination
-                    or current.get("foreground_processes") != connection
-                    or input_identity(*rc.get_text_with_cursor(
-                        window_id, preserve_wrapped_lines=True)) != initial_input):
-                raise ValueError("target connection or input changed during upload")
+            if current_destination != destination:
+                raise ValueError("target connection changed during upload (SSH destination)")
+            if _connection_identity(current) != connection:
+                raise ValueError("target connection changed during upload (foreground session)")
+            if input_identity(*rc.get_text_with_cursor(
+                    window_id, preserve_wrapped_lines=True, preserve_wrap_markers=True)) != initial_input:
+                raise ValueError("agent draft, cursor, or input context changed during upload")
             text = " ".join(shlex.quote(path) for path in paths) + " "
             if not rc.paste_text(window_id, text):
                 raise RuntimeError("kitty rejected the paste")

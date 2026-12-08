@@ -185,6 +185,22 @@ class KittyRCTests(unittest.TestCase):
         )
         self.assertEqual(run.call_args.kwargs["input"], b"2\r")
 
+    @patch("kitty_tab_monitor.kitty_rc.subprocess.run")
+    def test_can_retain_soft_wrap_markers_for_multiline_input_validation(self, run):
+        body = "\u203a long draft\rwrapped draft\r\n  hard continuation\n"
+        run.return_value = SimpleNamespace(
+            returncode=0, stdout=(body + "\x1b[2;8H").encode(), stderr=b"",
+        )
+
+        text, cursor = KittyRC(socket="unix:/tmp/kitty-test").get_text_with_cursor(
+            17, preserve_wrapped_lines=True, preserve_wrap_markers=True,
+        )
+
+        self.assertEqual(text, body)
+        self.assertEqual(cursor, (2, 8))
+        self.assertEqual(len(text.splitlines()), 3)
+        self.assertIn("--add-wrap-markers", run.call_args.args[0])
+
 
 if __name__ == "__main__":
     unittest.main()

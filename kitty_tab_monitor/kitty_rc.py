@@ -153,13 +153,14 @@ class KittyRC:
         return r.stdout.decode(errors="replace")
 
     def get_text_with_cursor(
-        self, window_id: int, extent: str = "screen", preserve_wrapped_lines: bool = False
+        self, window_id: int, extent: str = "screen", preserve_wrapped_lines: bool = False,
+        preserve_wrap_markers: bool = False,
     ) -> tuple[str, tuple[int, int] | None]:
         arguments = [
             "get-text", "--match", f"id:{window_id}", "--extent", extent,
             "--add-cursor",
         ]
-        if preserve_wrapped_lines:
+        if preserve_wrapped_lines or preserve_wrap_markers:
             arguments.append("--add-wrap-markers")
         r = self._run(arguments)
         if r.returncode != 0:
@@ -177,7 +178,7 @@ class KittyRC:
             row, column = cursor_matches[-1].groups()
             cursor = (int(row), int(column))
         text = _ANSI_CSI.sub("", raw)
-        if preserve_wrapped_lines:
+        if preserve_wrapped_lines and not preserve_wrap_markers:
             # Cursor rows refer to physical screen rows, not joined soft wraps.
             text = text.replace("\r\n", "\n").replace("\r", "\n")
         return text, cursor

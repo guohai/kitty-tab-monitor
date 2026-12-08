@@ -1,5 +1,6 @@
 import importlib.util
 import base64
+import copy
 import hashlib
 import json
 import os
@@ -108,6 +109,132 @@ class ClipboardFilesTests(unittest.TestCase):
     def test_other_platforms_do_not_run_macos_reader(self, run):
         self.assertEqual(clipboard_files(), [])
         run.assert_not_called()
+
+
+class InputIdentityTests(unittest.TestCase):
+    @staticmethod
+    def multiline_screen():
+        return ("agent output\n\u203a Analyze this draft\n"
+                "  second draft line\n  third draft line\n\n"
+                "  GPT-6.1-Sol xhigh\n  ? for shortcuts\n"
+                '[agent] 0:shell- 1:codex* "agent" 12:30')
+
+    def test_existing_text_allows_cursor_at_start_middle_or_end(self):
+        text = "agent output\n\u203a Some existing text\n\n  ? for shortcuts"
+        for column in (3, 8, 21):
+            with self.subTest(column=column):
+                input_identity(text, (2, column))
+
+    def test_multiline_draft_allows_any_input_row(self):
+        for cursor in ((2, 3), (2, 10), (3, 8), (4, 19)):
+            with self.subTest(cursor=cursor):
+                input_identity(self.multiline_screen(), cursor)
+
+    def test_soft_wrapped_draft_allows_unindented_continuation(self):
+        text = "agent output\n\u203a first part\rwrapped part\rfinal part\n\n  ? for shortcuts"
+        for cursor in ((2, 3), (3, 1), (3, 8), (4, 11)):
+            with self.subTest(cursor=cursor):
+                input_identity(text, cursor)
+
+    def test_blank_line_inside_multiline_input_is_allowed(self):
+        text = "agent output\n\u203a first line\n\n  last line\n\n  ? for shortcuts"
+        for cursor in ((3, 3), (4, 9)):
+            with self.subTest(cursor=cursor):
+                input_identity(text, cursor)
+
+    def test_quoted_text_inside_draft_is_not_a_new_input(self):
+        text = "agent output\n\u203a Review this:\n  > quoted text\n  last line\n\n  ? for shortcuts"
+        first = input_identity(text, (2, 10))
+        last = input_identity(text, (4, 8))
+        self.assertEqual(first[0], last[0])
+        self.assertNotEqual(first, last)
+
+    def test_entire_draft_participates_in_identity(self):
+        before = self.multiline_screen()
+        after = before.replace("third draft line", "changed draft line")
+        self.assertNotEqual(input_identity(before, (2, 8)), input_identity(after, (2, 8)))
+        self.assertNotEqual(input_identity(before, (3, 8)), input_identity(before, (4, 8)))
+
+    def test_changing_status_ui_does_not_change_input_identity(self):
+        cases = (
+            ("agent output\n\u203a existing draft\n  ? for shortcuts  99% context left",
+             "agent output\n\u203a existing draft\n  ? for shortcuts  98% context left"),
+            ("Running 1 shell command (9s \u00b7 timeout 1m)\n\u276f existing draft\nmanual mode on",
+             "Running 1 shell command (10s \u00b7 timeout 1m)\n\u276f existing draft\nmanual mode on"),
+            ("agent output\n\u203a existing draft\n[agent] 0:shell- 1:codex* 12:30",
+             "agent output\n\u203a existing draft\n[agent] 0:shell- 1:codex* 12:31"),
+            ("agent output\n\u203a existing draft\n[agent_0:shell- 1:codex* 12:30",
+             "agent output\n\u203a existing draft\n[agent_0:shell- 1:codex* 12:31"),
+        )
+        for before, after in cases:
+            with self.subTest(before=before):
+                self.assertEqual(input_identity(before, (2, 8)), input_identity(after, (2, 8)))
+
+    def test_working_timer_and_spinner_do_not_change_input_identity(self):
+        changes = (
+            ("\u2022 Working (9s \u2022 esc to interrupt)",
+             "\u2022 Working (10s \u2022 esc to interrupt)"),
+            ("\u2722 Churning\u2026 (59s \u00b7 \u2191 990 tokens \u00b7 thought for 4s)",
+             "\u273b Churning\u2026 (1m 0s \u00b7 \u2191 1.1k tokens \u00b7 thought for 5s)"),
+        )
+        for before, after in changes:
+            with self.subTest(before=before):
+                draft = "\u203a existing draft"
+                self.assertEqual(input_identity(f"{before}\n{draft}", (2, 8)),
+                                 input_identity(f"{after}\n{draft}", (2, 8)))
+                self.assertEqual(input_identity(f"{draft}\n{before}", (1, 8)),
+                                 input_identity(f"{draft}\n{after}", (1, 8)))
+
+    def test_working_timer_normalization_preserves_task_and_draft_changes(self):
+        before = ("\u2722 Churning\u2026 (59s \u00b7 waiting for review)\n"
+                  "\u203a Existing draft\n"
+                  "  \u2022 Working (9s \u2022 esc to interrupt)")
+        for old, new in (("waiting for review", "waiting for tests"),
+                         ("Churning", "Planning"), ("(9s", "(10s")):
+            with self.subTest(old=old):
+                self.assertNotEqual(input_identity(before, (2, 8)),
+                                    input_identity(before.replace(old, new), (2, 8)))
+
+    def test_tmux_working_title_spinner_preserves_session_identity(self):
+        before = ('agent output\n\u203a existing draft\n\n'
+                  '  GPT-6.2-Astra xhigh \u00b7 ~/Dev/project\n'
+                  '  \u2190 for agents \u00b7 ? for shortcuts\n'
+                  '[work]0:shell  1:codex*  2:tests  "\u2827 Codex working | project" 11:23')
+        after = before.replace("\u2827", "\u2807").replace("11:23", "11:24")
+        self.assertEqual(input_identity(before, (2, 8)), input_identity(after, (2, 8)))
+        for old, new in (("1:codex*  2:tests", "1:codex  2:tests*"),
+                         ("project\"", "other project\""), ("[work]", "[other]")):
+            with self.subTest(old=old):
+                self.assertNotEqual(input_identity(before, (2, 8)),
+                                    input_identity(after.replace(old, new), (2, 8)))
+
+    def test_status_like_text_in_draft_is_not_normalized(self):
+        before = "agent output\n\u203a existing draft: 99% context left\n  ? for shortcuts"
+        after = before.replace("99%", "98%")
+        self.assertNotEqual(input_identity(before, (2, 8)), input_identity(after, (2, 8)))
+
+    def test_tmux_window_switch_is_not_treated_as_clock_change(self):
+        for prefix in ("[agent] ", "[agent_"):
+            before = "agent output\n\u203a existing draft\n" + prefix + "0:shell- 1:codex* 12:30"
+            after = "agent output\n\u203a existing draft\n" + prefix + "0:shell* 1:codex- 12:31"
+            with self.subTest(prefix=prefix):
+                self.assertNotEqual(input_identity(before, (2, 8)), input_identity(after, (2, 8)))
+
+    def test_footer_output_menu_and_superseded_input_are_rejected(self):
+        cases = (
+            (self.multiline_screen(), (6, 8)),
+            (self.multiline_screen(), (7, 8)),
+            (self.multiline_screen(), (8, 8)),
+            ("\u203a earlier input\nAgent output", (2, 8)),
+            ("\u203a earlier input\n  old output\n\u203a newer input", (2, 8)),
+            ("\u276f 1. Yes\n  2. No", (2, 8)),
+            ("\u276f draft\n  Password:", (2, 12)),
+            ("\u276f draft\n----------------\nmanual mode on", (2, 8)),
+            ("\u276f draft", (1, 1)),
+        )
+        for text, cursor in cases:
+            with self.subTest(text=text, cursor=cursor), self.assertRaises(ValueError):
+                input_identity(text, cursor)
 
 
 class UploadTests(unittest.TestCase):
@@ -249,6 +376,143 @@ class UploadTests(unittest.TestCase):
         rc.send_key.assert_not_called()
         self.assertTrue(all(call.kwargs.get("preserve_wrapped_lines")
                             for call in rc.get_text_with_cursor.call_args_list))
+        self.assertTrue(all(call.kwargs.get("preserve_wrap_markers")
+                            for call in rc.get_text_with_cursor.call_args_list))
+
+    @patch("kitty_tab_monitor.clipboard_upload.upload_png", return_value=REMOTE_ROOT + "/image-test/snapshot.png")
+    @patch("kitty_tab_monitor.clipboard_upload.capture_png", side_effect=lambda output, clip: output.write_bytes(b"PNG test"))
+    def test_process_bookkeeping_changes_do_not_block_paste(self, _capture, _upload):
+        rc = self.make_rc()
+        initial = copy.deepcopy(rc.ls.return_value)
+        processes = initial[0]["tabs"][0]["windows"][0]["foreground_processes"]
+        processes[0]["cwd"] = "/tmp/old-cwd"
+        processes.append({"pid": 1300, "cmdline": ["helper"], "cwd": "/tmp/helper"})
+        updated = copy.deepcopy(initial)
+        changed = updated[0]["tabs"][0]["windows"][0]["foreground_processes"]
+        changed[0]["cwd"] = "/tmp/new-cwd"
+        changed.reverse()
+        rc.ls.side_effect = [initial, updated]
+        result = upload_to_window(rc, 7, "clip2png")
+        self.assertTrue(result["pasted"], result)
+        rc.paste_text.assert_called_once()
+        rc.send_key.assert_not_called()
+
+    @patch("kitty_tab_monitor.clipboard_upload.upload_png", return_value=REMOTE_ROOT + "/image-test/snapshot.png")
+    @patch("kitty_tab_monitor.clipboard_upload.capture_png", side_effect=lambda output, clip: output.write_bytes(b"PNG test"))
+    def test_real_connection_or_process_change_still_blocks_paste(self, _capture, _upload):
+        for change in ("pid", "host", "command", "disconnected"):
+            with self.subTest(change=change):
+                rc = self.make_rc()
+                initial = copy.deepcopy(rc.ls.return_value)
+                updated = copy.deepcopy(initial)
+                window = updated[0]["tabs"][0]["windows"][0]
+                process = window["foreground_processes"][0]
+                if change == "pid":
+                    process["pid"] += 1
+                elif change == "host":
+                    process["cmdline"][1] = "-# OtherHost |"
+                elif change == "command":
+                    process["cmdline"][-1] = "60014"
+                else:
+                    window["foreground_processes"] = []
+                rc.ls.side_effect = [initial, updated]
+                result = upload_to_window(rc, 7, "clip2png")
+                self.assertFalse(result["pasted"], result)
+                self.assertIn("changed", result["reason"])
+                self.assertIn("connection", result["reason"])
+                rc.paste_text.assert_not_called()
+
+    @patch("kitty_tab_monitor.clipboard_upload.upload_png", return_value=REMOTE_ROOT + "/image-test/snapshot.png")
+    @patch("kitty_tab_monitor.clipboard_upload.capture_png", side_effect=lambda output, clip: output.write_bytes(b"PNG test"))
+    def test_changing_footer_counters_do_not_block_paste(self, _capture, _upload):
+        rc = self.make_rc()
+        screen = "agent output\n\u203a existing draft\n  ? for shortcuts  99% context left"
+        rc.get_text_with_cursor.side_effect = [
+            (screen, (2, 8)), (screen.replace("99%", "98%"), (2, 8)),
+        ]
+        result = upload_to_window(rc, 7, "clip2png")
+        self.assertTrue(result["pasted"], result)
+        rc.paste_text.assert_called_once()
+
+    @patch("kitty_tab_monitor.clipboard_upload.upload_file",
+           return_value=REMOTE_ROOT + "/file-test/report.pdf")
+    def test_copied_file_pastes_after_working_timer_wraps(self, upload):
+        rc = self.make_rc()
+        draft = "\u203a existing draft\n  second draft line\n\n  ? for shortcuts"
+        before = "\u2022 Working (59s \u2022 esc to interrupt)\n" + draft
+        after = "\u2022 Working (1m 0s \u2022 esc to interrup\rt)\n" + draft
+        rc.get_text_with_cursor.side_effect = [(before, (3, 9)), (after, (4, 9))]
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "report.pdf"
+            source.write_bytes(b"copied report")
+            self.clipboard_files.return_value = [source]
+            result = upload_to_window(rc, 7, "clip2png")
+            self.assertTrue(result["pasted"], result)
+            upload.assert_called_once()
+        rc.paste_text.assert_called_once_with(7, REMOTE_ROOT + "/file-test/report.pdf ")
+        rc.send_key.assert_not_called()
+
+    @patch("kitty_tab_monitor.clipboard_upload._save_local",
+           return_value=REMOTE_ROOT + "/image-test/snapshot.png")
+    @patch("kitty_tab_monitor.clipboard_upload.capture_png",
+           side_effect=lambda output, clip: output.write_bytes(b"PNG test"))
+    def test_local_image_pastes_when_tmux_title_spinner_changes(self, _capture, save):
+        rc = self.make_rc()
+        rc.ls.return_value[0]["tabs"][0]["windows"][0]["foreground_processes"] = [
+            {"pid": 123, "cmdline": ["tmux", "attach"], "cwd": "/tmp"}
+        ]
+        screen = ('agent output\n\u203a \n\n'
+                  '  GPT-6.2-Astra xhigh \u00b7 ~/Dev/project\n'
+                  '  \u2190 for agents \u00b7 ? for shortcuts\n'
+                  '[work]0:shell  1:codex*  "\u2827 Codex working | project" 11:23')
+        rc.get_text_with_cursor.side_effect = [
+            (screen, (2, 3)), (screen.replace("\u2827", "\u2807"), (2, 3)),
+        ]
+        result = upload_to_window(rc, 7, "clip2png")
+        self.assertTrue(result["pasted"], result)
+        save.assert_called_once()
+        rc.paste_text.assert_called_once_with(7, REMOTE_ROOT + "/image-test/snapshot.png ")
+        rc.send_key.assert_not_called()
+
+    @patch("kitty_tab_monitor.clipboard_upload.upload_png", return_value=REMOTE_ROOT + "/image-test/snapshot.png")
+    @patch("kitty_tab_monitor.clipboard_upload.capture_png", side_effect=lambda output, clip: output.write_bytes(b"PNG test"))
+    def test_pastes_into_existing_and_wrapped_drafts_without_enter(self, _capture, _upload):
+        cases = (
+            ("agent output\n\u203a Analyze this ", (2, 16)),
+            (InputIdentityTests.multiline_screen(), (2, 8)),
+            (InputIdentityTests.multiline_screen(), (3, 8)),
+            ("agent output\n\u203a Long draft\rwrapped text\n\n  ? for shortcuts", (3, 13)),
+        )
+        for screen, cursor in cases:
+            with self.subTest(cursor=cursor):
+                rc = self.make_rc()
+                rc.get_text_with_cursor.return_value = (screen, cursor)
+                result = upload_to_window(rc, 7, "clip2png")
+                self.assertTrue(result["pasted"], result)
+                rc.paste_text.assert_called_once_with(7, REMOTE_ROOT + "/image-test/snapshot.png ")
+                rc.send_text.assert_not_called()
+                rc.send_key.assert_not_called()
+                rc.focus_tab.assert_not_called()
+                rc.focus_window.assert_not_called()
+
+    @patch("kitty_tab_monitor.clipboard_upload.upload_png", return_value=REMOTE_ROOT + "/image-test/snapshot.png")
+    @patch("kitty_tab_monitor.clipboard_upload.capture_png", side_effect=lambda output, clip: output.write_bytes(b"PNG test"))
+    def test_changed_multiline_draft_or_insertion_point_skips_paste(self, _capture, _upload):
+        initial = InputIdentityTests.multiline_screen()
+        cases = (
+            (initial.replace("third draft line", "updated draft line"), (2, 8)),
+            (initial, (3, 8)),
+            (initial, (2, 10)),
+        )
+        for screen, cursor in cases:
+            with self.subTest(cursor=cursor, screen=screen):
+                rc = self.make_rc()
+                rc.get_text_with_cursor.side_effect = [(initial, (2, 8)), (screen, cursor)]
+                result = upload_to_window(rc, 7, "clip2png")
+                self.assertFalse(result["pasted"])
+                self.assertIn("changed", result["reason"])
+                self.assertNotIn("connection", result["reason"])
+                rc.paste_text.assert_not_called()
 
     @patch("kitty_tab_monitor.clipboard_upload.upload_png", return_value=REMOTE_ROOT + "/image-test/snapshot.png")
     @patch("kitty_tab_monitor.clipboard_upload.capture_png", side_effect=lambda output, clip: output.write_bytes(b"PNG test"))
