@@ -75,6 +75,310 @@ class MonitorActionTests(unittest.TestCase):
         monitor.rc = FakeRC(send_ok=send_ok, send_error=send_error)
         return monitor
 
+    @patch("kitty_tab_monitor.monitor.time.sleep")
+    def test_retry_types_text_then_sends_native_enter(self, sleep):
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        before = self.codex_capacity_placeholder_screen()
+        after = before.replace("Ask Codex to do anything", "retry")
+        monitor.rc.send_text.return_value = True
+        monitor.rc.send_key.return_value = True
+        monitor.rc.get_text.return_value = after
+        monitor.rc.get_text_with_cursor.return_value = (after, (5, 8))
+        transport = Mock()
+        transport.attach_mock(monitor.rc.send_text, "text")
+        transport.attach_mock(sleep, "settle")
+        transport.attach_mock(monitor.rc.get_text_with_cursor, "cursor")
+        transport.attach_mock(monitor.rc.get_text, "screen")
+        transport.attach_mock(monitor.rc.send_key, "key")
+
+        self.assertTrue(monitor._submit_retry(11, before))
+
+        self.assertEqual(transport.mock_calls, [
+            call.text(11, "retry"),
+            call.settle(0.25),
+            call.cursor(11, preserve_wrapped_lines=True),
+            call.screen(11, extent="screen"),
+            call.key(11, "enter"),
+        ])
+        monitor.rc.focus_tab.assert_not_called()
+        monitor.rc.focus_window.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.time.sleep")
+    def test_retry_submits_when_typing_hides_codex_shortcuts_hint(self, _sleep):
+        before = self.codex_capacity_placeholder_screen()
+        after = before.replace("Ask Codex to do anything", "retry").replace(
+            "  ? for shortcuts · 2 warnings · f2 to view",
+            "  \u26a0 2 warnings · f2 to view",
+        )
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        monitor.rc.send_text.return_value = True
+        monitor.rc.send_key.return_value = True
+        monitor.rc.get_text.return_value = after
+        monitor.rc.get_text_with_cursor.return_value = (after, (5, 8))
+
+        self.assertTrue(monitor._submit_retry(11, before))
+
+        monitor.rc.send_text.assert_called_once_with(11, "retry")
+        monitor.rc.send_key.assert_called_once_with(11, "enter")
+        monitor.rc.focus_tab.assert_not_called()
+        monitor.rc.focus_window.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.time.sleep")
+    def test_retry_submits_when_status_rows_change_but_task_does_not(self, _sleep):
+        before = self.codex_capacity_placeholder_screen().replace(
+            "\n\n› Ask", "\n1 background terminal running · /ps to view · /stop to close\n› Ask",
+        )
+        after = before.replace("Ask Codex to do anything", "retry").replace(
+            "1 background terminal running", "2 background terminals running",
+        ).replace("19:17", "19:18").replace(
+            "  ? for shortcuts · 2 warnings · f2 to view", "",
+        )
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        monitor.rc.send_text.return_value = True
+        monitor.rc.send_key.return_value = True
+        monitor.rc.get_text.return_value = after
+        monitor.rc.get_text_with_cursor.return_value = (after, (5, 8))
+
+        self.assertTrue(monitor._submit_retry(11, before))
+        monitor.rc.send_key.assert_called_once_with(11, "enter")
+
+    @patch("kitty_tab_monitor.monitor.time.sleep")
+    def test_retry_still_checks_final_input_task_and_tmux_target(self, _sleep):
+        before = self.codex_capacity_placeholder_screen()
+        typed = before.replace("Ask Codex to do anything", "retry")
+        cases = (
+            typed.replace("retry", "retry my draft"),
+            typed.replace("retry", "retry\n  another draft line"),
+            typed.replace("Inspect the app", "Another task"),
+            typed.replace("Selected model is at capacity", "Permission denied"),
+            typed.replace("/workspace/app", "/workspace/other"),
+            typed.replace("2:codex* 3:zsh", "2:codex- 3:zsh*"),
+            typed.replace("› retry", "› 1. Yes"),
+            typed + "\nPassword:",
+            typed + "\n(END)",
+            typed + "\n› another input",
+            "",
+        )
+        for final in cases:
+            with self.subTest(final=final):
+                monitor = self.make_monitor()
+                monitor.rc = Mock()
+                monitor.rc.send_text.return_value = True
+                monitor.rc.get_text_with_cursor.return_value = (typed, (5, 8))
+                monitor.rc.get_text.return_value = final
+
+                self.assertFalse(monitor._submit_retry(11, before))
+                monitor.rc.send_key.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.time.sleep")
+    def test_retry_with_failed_text_send_never_presses_enter(self, sleep):
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        monitor.rc.send_text.return_value = False
+
+        self.assertFalse(monitor._submit_retry(11, self.codex_capacity_placeholder_screen()))
+
+        monitor.rc.send_key.assert_not_called()
+        monitor.rc.get_text_with_cursor.assert_not_called()
+        sleep.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.time.sleep")
+    def test_retry_does_not_submit_changed_input_or_cursor(self, _sleep):
+        before = self.codex_capacity_placeholder_screen()
+        after = before.replace("Ask Codex to do anything", "retry")
+        cases = (
+            (after, None),
+            (after, (5, 3)),
+            (after, (1, 8)),
+            (after, (50, 8)),
+            (after.replace("› retry", "› retryretry"), (5, 13)),
+            (after.replace("› retry", "› retry my draft"), (5, 17)),
+            (after.replace("› retry", "› retry\n  more text"), (6, 12)),
+            (after + "\n› new input", (5, 8)),
+        )
+        for screen, cursor in cases:
+            with self.subTest(cursor=cursor, screen=screen):
+                monitor = self.make_monitor()
+                monitor.rc = Mock()
+                monitor.rc.send_text.return_value = True
+                monitor.rc.get_text.return_value = screen
+                monitor.rc.get_text_with_cursor.return_value = (screen, cursor)
+
+                self.assertFalse(monitor._submit_retry(11, before))
+
+                monitor.rc.send_text.assert_called_once_with(11, "retry")
+                monitor.rc.send_key.assert_not_called()
+
+    def test_retry_never_types_into_an_existing_draft(self):
+        placeholder = self.codex_capacity_placeholder_screen()
+        for screen in (
+            placeholder.replace("Ask Codex to do anything", "My unsent draft"),
+            placeholder.replace("Ask Codex to do anything\n ", "\n  More draft text"),
+        ):
+            with self.subTest(screen=screen):
+                monitor = self.make_monitor()
+                monitor.rc = Mock()
+                monitor.rc.get_text.return_value = screen
+                monitor.rc.get_text_with_cursor.return_value = (screen, (5, 3))
+
+                self.assertFalse(monitor._transient_model_failure_text(11, screen, signature(screen, 40)))
+                self.assertFalse(monitor._submit_retry(11, screen))
+                monitor.rc.send_text.assert_not_called()
+                monitor.rc.send_key.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.time.sleep")
+    def test_retry_does_not_submit_when_context_changes(self, _sleep):
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        before = self.codex_capacity_placeholder_screen()
+        after = before.replace("Ask Codex to do anything", "retry")
+        monitor.rc.send_text.return_value = True
+        monitor.rc.get_text_with_cursor.return_value = (after, (5, 8))
+        monitor.rc.get_text.return_value = after.replace("Inspect the app", "Another task")
+
+        self.assertFalse(monitor._submit_retry(11, before))
+
+        monitor.rc.send_key.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.time.sleep")
+    def test_retry_does_not_submit_when_cursor_read_fails(self, _sleep):
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        monitor.rc.send_text.return_value = True
+        monitor.rc.get_text_with_cursor.side_effect = RuntimeError("no cursor")
+
+        self.assertFalse(monitor._submit_retry(11, self.codex_capacity_placeholder_screen()))
+
+        monitor.rc.send_key.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.time.sleep")
+    def test_retry_does_not_submit_when_final_screen_read_fails(self, _sleep):
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        before = self.codex_capacity_placeholder_screen()
+        after = before.replace("Ask Codex to do anything", "retry")
+        monitor.rc.send_text.return_value = True
+        monitor.rc.get_text_with_cursor.return_value = (after, (5, 8))
+        monitor.rc.get_text.side_effect = RuntimeError("window unavailable")
+
+        self.assertFalse(monitor._submit_retry(11, before))
+        monitor.rc.send_key.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.time.sleep")
+    def test_retry_reports_failed_native_enter(self, _sleep):
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        before = self.codex_capacity_placeholder_screen()
+        after = before.replace("Ask Codex to do anything", "retry")
+        monitor.rc.send_text.return_value = True
+        monitor.rc.get_text.return_value = after
+        monitor.rc.get_text_with_cursor.return_value = (after, (5, 8))
+        monitor.rc.send_key.return_value = False
+
+        self.assertFalse(monitor._submit_retry(11, before))
+
+        monitor.rc.send_text.assert_called_once_with(11, "retry")
+        monitor.rc.send_key.assert_called_once_with(11, "enter")
+
+    @patch("kitty_tab_monitor.monitor.time.sleep")
+    def test_retry_logs_why_enter_was_withheld(self, _sleep):
+        messages = []
+        monitor = self.make_monitor(logger=messages.append)
+        monitor.rc = Mock()
+        before = self.codex_capacity_placeholder_screen()
+        after = before.replace("Ask Codex to do anything", "retryretry")
+        monitor.rc.send_text.return_value = True
+        monitor.rc.get_text_with_cursor.return_value = (after, (5, 13))
+
+        self.assertFalse(monitor._submit_retry(11, before))
+
+        details = json.loads(messages[-1].split(" :: ", 1)[1])
+        self.assertEqual(details["action"], "retry (not submitted)")
+        self.assertEqual(details["reason"], "retry input changed before Enter")
+        monitor.rc.send_key.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    @patch("kitty_tab_monitor.monitor.time.sleep")
+    @patch("kitty_tab_monitor.monitor.time.monotonic")
+    def test_failed_retry_submission_never_appends_duplicate_retry(self, monotonic, _sleep, decide_mock):
+        messages = []
+        monitor = self.make_monitor(logger=messages.append)
+        monitor.rc = Mock()
+        monitor.awake = Mock()
+        before = self.codex_capacity_placeholder_screen()
+        after = before.replace("Ask Codex to do anything", "retry")
+        monitor.rc.ls.return_value = self.window_listing()
+        monitor.rc.get_text.return_value = before
+        monitor.rc.get_text_with_cursor.return_value = (before, (5, 3))
+        monitor.rc.send_key.return_value = False
+
+        def type_retry(_wid, value):
+            self.assertEqual(value, "retry")
+            monitor.rc.get_text.return_value = after
+            monitor.rc.get_text_with_cursor.return_value = (after, (5, 8))
+            return True
+
+        monitor.rc.send_text.side_effect = type_retry
+        monotonic.return_value = 100.0
+        monitor.tick()
+        monitor.tick()
+        monotonic.return_value = 400.0
+        monitor.tick()
+
+        retry = monitor.transient_model_retries[11]
+        self.assertFalse(retry["awaiting_result"])
+        self.assertEqual(retry["attempts"], 0)
+        self.assertIn("SEND FAILED retry + Enter", messages[-1])
+        monotonic.return_value = 1000.0
+        monitor.tick()
+        monitor.tick()
+        monitor.tick()
+
+        monitor.rc.send_text.assert_called_once_with(11, "retry")
+        monitor.rc.send_key.assert_called_once_with(11, "enter")
+        self.assertNotIn(11, monitor.transient_model_retries)
+        monitor.awake.set_hold.assert_has_calls([call(True), call(False)])
+        decide_mock.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    @patch("kitty_tab_monitor.monitor.time.sleep")
+    @patch("kitty_tab_monitor.monitor.time.monotonic")
+    def test_scheduled_retry_submits_after_input_hides_shortcuts(self, monotonic, _sleep, decide_mock):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        before = self.codex_capacity_placeholder_screen()
+        after = before.replace("Ask Codex to do anything", "retry").replace(
+            "? for shortcuts · 2 warnings", "\u26a0 2 warnings",
+        )
+        monitor.rc.ls.return_value = self.window_listing()
+        monitor.rc.get_text.return_value = before
+        monitor.rc.get_text_with_cursor.return_value = (before, (5, 3))
+        monitor.rc.send_key.return_value = True
+
+        def type_retry(_wid, value):
+            self.assertEqual(value, "retry")
+            monitor.rc.get_text.return_value = after
+            monitor.rc.get_text_with_cursor.return_value = (after, (5, 8))
+            return True
+
+        monitor.rc.send_text.side_effect = type_retry
+        monotonic.return_value = 100.0
+        monitor.tick()
+        monitor.tick()
+        monotonic.return_value = 400.0
+        monitor.tick()
+
+        monitor.rc.send_text.assert_called_once_with(11, "retry")
+        monitor.rc.send_key.assert_called_once_with(11, "enter")
+        retry = monitor.transient_model_retries[11]
+        self.assertEqual(retry["attempts"], 1)
+        self.assertTrue(retry["awaiting_result"])
+        decide_mock.assert_not_called()
+
     @staticmethod
     def window_listing():
         return [{
@@ -179,6 +483,7 @@ class MonitorActionTests(unittest.TestCase):
         monitor.rc.get_text.return_value = auto_screen
         monitor.rc.send_key.return_value = True
         monitor.rc.send_text.return_value = True
+        monitor._submit_retry = Mock(return_value=True)
 
         monitor.tick()
         monitor.tick()
@@ -191,12 +496,12 @@ class MonitorActionTests(unittest.TestCase):
         monitor.tick()
         monitor.tick()
 
-        monitor.rc.send_text.assert_called_once_with(11, "retry\r")
+        monitor._submit_retry.assert_called_once_with(11, manual_screen)
         monitor.rc.focus_tab.assert_not_called()
         monitor.rc.focus_window.assert_not_called()
         decide_mock.assert_not_called()
         self.assertIn("SENT Shift+Tab", messages[-2])
-        self.assertIn("SENT 'retry\\r'", messages[-1])
+        self.assertIn("SENT retry + Enter", messages[-1])
 
     @patch("kitty_tab_monitor.monitor.decide")
     def test_classifier_blocked_another_retry_wording_switches_mode(
@@ -281,6 +586,7 @@ class MonitorActionTests(unittest.TestCase):
         monitor.awake = Mock()
         monitor.rc = Mock()
         monitor.rc.send_text.return_value = True
+        monitor._submit_retry = Mock(return_value=True)
         state = WindowState()
         window = {"window_id": 11, "tab_id": 4}
 
@@ -326,11 +632,11 @@ class MonitorActionTests(unittest.TestCase):
         self.assertTrue(recover(fourth, 9999.0))
 
         self.assertEqual(
-            monitor.rc.send_text.call_args_list,
+            monitor._submit_retry.call_args_list,
             [
-                call(11, "retry\r"),
-                call(11, "retry\r"),
-                call(11, "retry\r"),
+                call(11, first),
+                call(11, second),
+                call(11, third),
             ],
         )
         self.assertTrue(monitor.transient_model_retries[11]["exhausted"])
@@ -340,12 +646,281 @@ class MonitorActionTests(unittest.TestCase):
         )
         self.assertIn("retries exhausted", messages[-1])
 
+    @patch("kitty_tab_monitor.monitor.decide")
+    @patch("kitty_tab_monitor.monitor.time.monotonic")
+    def test_selected_model_capacity_retries_in_exact_window_without_llm(
+        self, monotonic, decide_mock
+    ):
+        messages = []
+        monitor = self.make_monitor(logger=messages.append)
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        monitor.rc.get_text.return_value = "■ Selected model is at capacity\n\n›"
+        monitor.rc.send_text.return_value = True
+        monitor._submit_retry = Mock(return_value=True)
+        monotonic.return_value = 100.0
+
+        monitor.tick()
+        monitor.tick()
+        self.assertEqual(monitor.transient_model_retries[11]["next_retry_at"], 400.0)
+        monitor.rc.send_text.assert_not_called()
+        monotonic.return_value = 399.9
+        monitor.tick()
+        monitor.rc.send_text.assert_not_called()
+        monotonic.return_value = 400.0
+        monitor.tick()
+        monitor.tick()
+
+        monitor._submit_retry.assert_called_once_with(11, monitor.rc.get_text.return_value)
+        monitor.rc.focus_tab.assert_not_called()
+        monitor.rc.focus_window.assert_not_called()
+        decide_mock.assert_not_called()
+        self.assertIn("retry scheduled", messages[0])
+        self.assertEqual(json.loads(messages[-1].split(" :: ", 1)[1])["action"], "retry + Enter")
+
+    @staticmethod
+    def codex_capacity_placeholder_screen():
+        return "\n".join([
+            "› Inspect the app",
+            "",
+            "■ Selected model is at capacity. Please try a different model.",
+            "",
+            "› Ask Codex to do anything",
+            " ",
+            "  GPT-6.1-Sol xhigh · /workspace/app",
+            "  ? for shortcuts · 2 warnings · f2 to view",
+            '[app]0:codex- 1:zsh  2:codex* 3:zsh  "Astation" 19:17 14-Oct-26',
+        ])
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    @patch("kitty_tab_monitor.monitor.time.monotonic")
+    def test_capacity_retry_accepts_cursor_confirmed_codex_placeholder(self, monotonic, decide_mock):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        screen = self.codex_capacity_placeholder_screen()
+        monitor.rc.get_text.return_value = screen
+        monitor.rc.get_text_with_cursor.return_value = (screen, (5, 3))
+        monitor.rc.send_text.return_value = True
+        monitor._submit_retry = Mock(return_value=True)
+        monotonic.return_value = 100.0
+
+        monitor.tick()
+        monitor.tick()
+        self.assertEqual(monitor.transient_model_retries[11]["next_retry_at"], 400.0)
+        monitor.awake.set_hold.assert_called_once_with(True)
+        self.assertTrue(monitor.pending_work[11])
+        monotonic.return_value = 400.0
+        monitor.tick()
+        monitor.tick()
+
+        monitor._submit_retry.assert_called_once_with(11, screen)
+        monitor.rc.focus_tab.assert_not_called()
+        monitor.rc.focus_window.assert_not_called()
+        decide_mock.assert_not_called()
+        for captured in monitor.rc.get_text_with_cursor.call_args_list:
+            self.assertEqual(captured, call(11, preserve_wrapped_lines=True))
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    @patch("kitty_tab_monitor.monitor.time.monotonic", return_value=100.0)
+    def test_capacity_placeholder_requires_cursor_confirmation(self, _monotonic, decide_mock):
+        for cursor in (None, (5, 20), (1, 3), (50, 3)):
+            with self.subTest(cursor=cursor):
+                monitor = self.make_monitor()
+                monitor.awake = Mock()
+                monitor.rc = Mock()
+                monitor.rc.ls.return_value = self.window_listing()
+                screen = self.codex_capacity_placeholder_screen()
+                monitor.rc.get_text.return_value = screen
+                monitor.rc.get_text_with_cursor.return_value = (screen, cursor)
+                monitor.tick()
+                monitor.tick()
+                self.assertNotIn(11, monitor.transient_model_retries)
+                monitor.rc.send_text.assert_not_called()
+                monitor.awake.set_hold.assert_not_called()
+        decide_mock.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.time.monotonic", return_value=100.0)
+    def test_capacity_placeholder_with_unavailable_cursor_never_schedules_retry(self, _monotonic):
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        monitor.rc.get_text_with_cursor.side_effect = RuntimeError("cursor metadata unavailable")
+        screen = self.codex_capacity_placeholder_screen()
+        self.assertFalse(monitor._recover_transient_model_failure(
+            {"window_id": 11, "tab_id": 4}, WindowState(), signature(screen, 40), screen,
+            running_task=False, paused=True, remote_down=False,
+        ))
+        self.assertNotIn(11, monitor.transient_model_retries)
+        monitor.rc.send_text.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    @patch("kitty_tab_monitor.monitor.time.monotonic")
+    def test_capacity_retry_rechecks_placeholder_cursor_before_send(self, monotonic, decide_mock):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        screen = self.codex_capacity_placeholder_screen()
+        monitor.rc.get_text.return_value = screen
+        monitor.rc.get_text_with_cursor.return_value = (screen, (5, 3))
+        monotonic.return_value = 100.0
+        monitor.tick()
+        monitor.tick()
+        self.assertIn(11, monitor.transient_model_retries)
+        monotonic.return_value = 400.0
+        monitor.rc.get_text_with_cursor.side_effect = [(screen, (5, 3)), (screen, (5, 20))]
+
+        monitor.tick()
+
+        monitor.rc.send_text.assert_not_called()
+        monitor.rc.get_text_with_cursor.side_effect = None
+        monitor.rc.get_text_with_cursor.return_value = (screen, (5, 20))
+        monitor.tick()
+        self.assertNotIn(11, monitor.transient_model_retries)
+        self.assertEqual(monitor.awake.set_hold.call_args_list, [call(True), call(False)])
+        decide_mock.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.time.monotonic", return_value=100.0)
+    def test_capacity_placeholder_uses_physical_cursor_rows_after_soft_wraps(self, _monotonic):
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        screen = self.codex_capacity_placeholder_screen()
+        physical = screen.replace("Inspect the app", "Inspect the\napp")
+        monitor.rc.get_text.return_value = screen
+        monitor.rc.get_text_with_cursor.return_value = (physical, (6, 3))
+
+        surface = monitor._transient_model_failure_text(11, screen, signature(screen, 40))
+
+        self.assertIn("Selected model is at capacity", surface)
+        self.assertNotIn("Ask Codex to do anything", surface)
+        self.assertTrue(monitor._latest_input_is_empty(surface))
+
+    @patch("kitty_tab_monitor.monitor.time.monotonic", return_value=100.0)
+    def test_capacity_placeholder_rejects_changed_screen_before_scheduling(self, _monotonic):
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        screen = self.codex_capacity_placeholder_screen()
+        monitor.rc.get_text_with_cursor.return_value = (screen, (5, 3))
+        monitor.rc.get_text.return_value = screen.replace("Ask Codex to do anything", "My unsent draft")
+        self.assertEqual(monitor._transient_model_failure_text(11, screen, signature(screen, 40)), "")
+        monitor.rc.send_text.assert_not_called()
+
+    def test_old_capacity_error_is_not_recovered_behind_new_completed_turn(self):
+        for completed in (
+            "● Done successfully.\n✻ Worked for 2s · done",
+            "• Done successfully.\n  Worked for 2s • 4:06 PM",
+        ):
+            with self.subTest(completed=completed):
+                monitor = self.make_monitor()
+                monitor.rc = Mock()
+                screen = self.codex_capacity_placeholder_screen().replace(
+                    "› Ask Codex to do anything",
+                    "› retry\n" + completed + "\n› Ask Codex to do anything",
+                )
+                self.assertEqual(monitor._transient_model_failure_text(11, screen, signature(screen, 40)), "")
+                monitor.rc.get_text_with_cursor.assert_not_called()
+
+    def test_placeholder_cursor_does_not_override_active_menu_or_newer_input(self):
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        screen = self.codex_capacity_placeholder_screen()
+        menu = screen.replace("Ask Codex to do anything", "1. Retry")
+        self.assertEqual(monitor._transient_model_failure_text(11, menu, signature(menu, 40)), "")
+        newer_input = screen + "\n› My unsent draft"
+        monitor.rc.get_text_with_cursor.return_value = (newer_input, (5, 3))
+        self.assertEqual(monitor._transient_model_failure_text(11, newer_input, signature(newer_input, 40)), "")
+        monitor.rc.send_text.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.time.monotonic")
+    def test_identical_capacity_screen_completes_bounded_retry_sequence(self, monotonic):
+        messages = []
+        monitor = self.make_monitor(logger=messages.append)
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        monitor.rc.send_text.return_value = True
+        monitor._submit_retry = Mock(return_value=True)
+        screen = "■ Selected model is at capacity\n\n›"
+        monitor.rc.get_text.return_value = screen
+        state = WindowState()
+        window = {"window_id": 11, "tab_id": 4}
+
+        def recover(now, running=False):
+            monotonic.return_value = now
+            return monitor._recover_transient_model_failure(
+                window, state, signature(screen, monitor.cfg.capture_lines), screen,
+                running_task=running, paused=True, remote_down=False,
+            )
+
+        self.assertTrue(recover(100.0))
+        self.assertTrue(recover(400.0))
+        self.assertTrue(recover(459.9))
+        self.assertEqual(monitor._submit_retry.call_count, 1)
+        self.assertTrue(recover(460.0, running=True))
+        self.assertTrue(monitor.transient_model_retries[11]["awaiting_result"])
+        self.assertTrue(recover(460.0))
+        self.assertEqual(monitor.transient_model_retries[11]["next_retry_at"], 1060.0)
+        self.assertTrue(recover(1059.9))
+        self.assertEqual(monitor._submit_retry.call_count, 1)
+        self.assertTrue(recover(1060.0))
+        self.assertTrue(recover(1120.0))
+        self.assertEqual(monitor.transient_model_retries[11]["next_retry_at"], 2920.0)
+        self.assertTrue(recover(2920.0))
+        self.assertTrue(recover(2980.0))
+        self.assertTrue(recover(10000.0))
+
+        self.assertEqual(monitor._submit_retry.call_args_list, [call(11, screen)] * 3)
+        self.assertTrue(monitor.transient_model_retries[11]["exhausted"])
+        self.assertEqual(monitor.awake.set_hold.call_args_list, [call(True), call(False)])
+        self.assertIn("retries exhausted", messages[-1])
+
+    @patch("kitty_tab_monitor.monitor.time.monotonic", return_value=100.0)
+    def test_capacity_failure_while_running_does_not_start_retries(self, _monotonic):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        screen = "■ Selected model is at capacity\n\n›"
+        self.assertTrue(monitor._recover_transient_model_failure(
+            {"window_id": 11, "tab_id": 4}, WindowState(), signature(screen, 40), screen,
+            running_task=True, paused=True, remote_down=False,
+        ))
+        self.assertNotIn(11, monitor.transient_model_retries)
+        monitor.rc.send_text.assert_not_called()
+        monitor.awake.set_hold.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.time.monotonic")
+    def test_pending_capacity_retry_is_cancelled_for_password_or_pager(self, monotonic):
+        for suffix in ("Enter password:", "(END)"):
+            with self.subTest(suffix=suffix):
+                monitor = self.make_monitor()
+                monitor.awake = Mock()
+                monitor.rc = Mock()
+                state = WindowState()
+                window = {"window_id": 11, "tab_id": 4}
+                screen = "Selected model is at capacity\n\n›"
+                monotonic.return_value = 100.0
+                self.assertTrue(monitor._recover_transient_model_failure(
+                    window, state, signature(screen, 40), screen,
+                    running_task=False, paused=True, remote_down=False,
+                ))
+                screen += "\n" + suffix
+                monotonic.return_value = 400.0
+                self.assertFalse(monitor._recover_transient_model_failure(
+                    window, state, signature(screen, 40), screen,
+                    running_task=False, paused=True, remote_down=False,
+                ))
+                self.assertNotIn(11, monitor.transient_model_retries)
+                monitor.rc.send_text.assert_not_called()
+                self.assertEqual(monitor.awake.set_hold.call_args_list, [call(True), call(False)])
+
     @patch("kitty_tab_monitor.monitor.time.monotonic", return_value=100.0)
     def test_transient_model_retry_success_releases_bounded_hold(self, _monotonic):
         monitor = self.make_monitor()
         monitor.awake = Mock()
         monitor.rc = Mock()
         monitor.rc.send_text.return_value = True
+        monitor._submit_retry = Mock(return_value=True)
         state = WindowState()
         window = {"window_id": 11, "tab_id": 4}
         failure = (
@@ -1304,7 +1879,10 @@ class MonitorActionTests(unittest.TestCase):
                 self.assertTrue(decision["press_enter"])
 
     @patch("kitty_tab_monitor.monitor.decide")
-    def test_ghost_continuation_bypasses_llm_prefilter(self, decide_mock):
+    def test_short_continuation_reviews_preceding_turn(self, decide_mock):
+        decide_mock.return_value = ({
+            **self.decision, "text_to_send": "", "reason": "approve design section",
+        }, None)
         monitor = self.make_monitor()
         monitor.awake = Mock()
         monitor.rc = Mock()
@@ -1326,7 +1904,10 @@ class MonitorActionTests(unittest.TestCase):
         monitor.tick()
         monitor.tick()
 
-        decide_mock.assert_not_called()
+        decide_mock.assert_called_once()
+        self.assertIn("Section 2 of 6", decide_mock.call_args.args[2])
+        self.assertIn("Good?", decide_mock.call_args.args[2])
+        self.assertNotIn("5 tasks", decide_mock.call_args.args[2])
         monitor.rc.send_text.assert_called_once_with(11, "yes\r")
         monitor.rc.send_key.assert_not_called()
 
@@ -1358,6 +1939,9 @@ class MonitorActionTests(unittest.TestCase):
 
     @patch("kitty_tab_monitor.monitor.decide")
     def test_continuation_resumes_after_adb_pairing_success(self, decide_mock):
+        decide_mock.return_value = ({
+            **self.decision, "text_to_send": "", "reason": "pairing success verified",
+        }, None)
         monitor = self.make_monitor()
         monitor.awake = Mock()
         monitor.rc = Mock()
@@ -1376,8 +1960,248 @@ class MonitorActionTests(unittest.TestCase):
         monitor.tick()
         monitor.tick()
 
-        decide_mock.assert_not_called()
+        decide_mock.assert_called_once()
+        self.assertIn("Successfully paired to", decide_mock.call_args.args[2])
         monitor.rc.send_text.assert_called_once_with(11, "continue\r")
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_external_handoffs_never_submit_invented_completion(self, decide_mock):
+        cases = (
+            (
+                "The test that would confirm it is the same step 3:\n"
+                "1. In Chrome, open chrome://flags, search for echo, and set the "
+                "system echo-cancellation flag to Disabled. Relaunch Chrome.\n"
+                "2. Set the macOS menu-bar Mic Mode to Standard.\n"
+                "3. Open the page and tell me, and I'll rerun step 3.\n"
+                "The test files are still in /tmp/dialf-exp for the rerun.",
+                "flag disabled and mic mode standard, rerun step 3",
+            ),
+            ("Ask the reviewer to approve the deployment, then tell me.", "continue"),
+            ("I need you to plug in the device and unlock its screen.", "yes"),
+            ("Tell me when you hear the tone on the other phone.", "continue"),
+            ("Waiting for the admin to grant account access.", "access granted"),
+            ("This needs human confirmation of the reading on the device.", "yes"),
+            ("Once the team finishes the migration, I can rerun the test.", "continue"),
+        )
+        for request, answer in cases:
+            with self.subTest(request=request):
+                messages = []
+                monitor = self.make_monitor(logger=messages.append)
+                monitor.awake = Mock()
+                monitor.rc = Mock()
+                monitor.rc.ls.return_value = self.window_listing()
+                screen = (
+                    request + "\n* Worked for 4s - done\n"
+                    + "❯ " + answer + "\nauto mode on · for agents"
+                )
+                monitor.rc.get_text.return_value = screen
+                monitor.rc.get_text_with_cursor.return_value = (
+                    screen, (len(screen.splitlines()) - 1, 3)
+                )
+
+                for _ in range(4):
+                    monitor.tick()
+
+                monitor.rc.send_text.assert_not_called()
+                monitor.rc.send_key.assert_not_called()
+                self.assertEqual(len(messages), 1)
+                self.assertIn("HELD FOR HUMAN REVIEW", messages[-1])
+                details = json.loads(messages[-1].split(" :: ", 1)[1])
+                self.assertEqual(
+                    details["reason"], "external prerequisite needs real completion"
+                )
+        decide_mock.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.decide", return_value=(decision, None))
+    def test_external_handoff_without_suggestion_cannot_get_llm_completion(self, decide_mock):
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        screen = (
+            "I need you to log in through the browser before we can continue.\n"
+            "Can you do that now?\n* Worked for 4s - done\n❯\n"
+            "auto mode on · for agents"
+        )
+
+        monitor._handle(
+            {"window_id": 11, "tab_id": 4}, WindowState(),
+            signature(screen, monitor.cfg.capture_lines), screen, "agent",
+        )
+
+        decide_mock.assert_not_called()
+        monitor.rc.send_text.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_success_words_do_not_override_pending_external_work(self, decide_mock):
+        results = (
+            'Reply "done" after you finish.',
+            "If the tool succeeds, all steps will be complete.",
+            "I'll use the browser tool to change the settings.",
+            "Ran browser tool\n  └ Failed: access denied",
+            "Ran browser tool\n  └ Flag disabled; Mic Mode could not be changed",
+            "Ran unrelated test\n  └ Successfully completed",
+        )
+        for result in results:
+            with self.subTest(result=result):
+                monitor = self.make_monitor()
+                monitor.rc = Mock()
+                screen = (
+                    "I need you to change the flag and Mic Mode before the rerun.\n"
+                    + result + "\n* Worked for 4s - done\n"
+                    '❯ flag and Mic Mode changed; all steps done\n'
+                    "auto mode on · for agents"
+                )
+                monitor._handle(
+                    {"window_id": 11, "tab_id": 4}, WindowState(),
+                    signature(screen, monitor.cfg.capture_lines), screen, "agent",
+                    decision_surface=Monitor._pending_input_surface(screen, 40),
+                )
+
+                monitor.rc.send_text.assert_not_called()
+        decide_mock.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_unrecognized_handoff_short_answers_require_semantic_review(self, decide_mock):
+        decide_mock.return_value = ({
+            **self.decision, "action": "none", "text_to_send": "",
+            "press_enter": False, "reason": "await actual external work",
+        }, None)
+        for request, answer in (
+            ("Maya owns the hardware check. Her result is still outstanding.", "yes"),
+            ("请先在手机上打开页面，完成后告诉我，我再继续测试。", "继续"),
+        ):
+            with self.subTest(request=request):
+                decide_mock.reset_mock()
+                monitor = self.make_monitor()
+                monitor.rc = Mock()
+                monitor.rc.ls.return_value = self.window_listing()
+                screen = (
+                    request + "\n* Worked for 4s - done\n❯ " + answer
+                    + "\nauto mode on · for agents"
+                )
+                monitor.rc.get_text.return_value = screen
+
+                monitor.tick()
+                monitor.tick()
+
+                decide_mock.assert_called_once()
+                self.assertIn(request, decide_mock.call_args.args[2])
+                monitor.rc.send_text.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_real_tool_results_in_new_turn_can_release_continuation(self, decide_mock):
+        decide_mock.return_value = ({
+            **self.decision, "text_to_send": "", "reason": "tool verified all prerequisites",
+        }, None)
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        screen = (
+            "I need you to set both settings before the rerun.\n"
+            "✻ Worked for 4s · done\n"
+            "❯ Use the available browser and OS tools instead.\n"
+            "Ran browser settings tool\n  └ system echo cancellation: disabled\n"
+            "Ran OS mic tool\n  └ Mic Mode: Standard\n"
+            "Ran browser open tool\n  └ Page reopened; microphone active\n"
+            "All three required steps verified by the tools. Rerun step 3?\n"
+            "✻ Worked for 4s · done\n❯ continue\nauto mode on · for agents"
+        )
+        monitor.rc.get_text.return_value = screen
+        monitor.rc.get_text_with_cursor.return_value = (
+            screen, (len(screen.splitlines()) - 1, 3)
+        )
+
+        monitor.tick()
+        monitor.tick()
+
+        decide_mock.assert_called_once()
+        surface = decide_mock.call_args.args[2]
+        self.assertIn("Ran browser settings tool", surface)
+        self.assertIn("Mic Mode: Standard", surface)
+        self.assertIn("Page reopened; microphone active", surface)
+        self.assertNotIn("I need you to", surface)
+        monitor.rc.send_text.assert_called_once_with(11, "continue\r")
+
+    @patch("kitty_tab_monitor.monitor.decide", return_value=(decision, None))
+    def test_handoff_does_not_block_safe_tool_approval(self, decide_mock):
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        screen = (
+            "Shell command\n"
+            "Check device state while waiting for the operator.\n"
+            "│ adb devices -l\nDo you want to proceed?\n❯ 1. Yes\n  2. No"
+        )
+        monitor.rc.get_text.return_value = screen
+
+        monitor._handle(
+            {"window_id": 11, "tab_id": 4}, WindowState(),
+            signature(screen, monitor.cfg.capture_lines), screen, "agent",
+        )
+
+        decide_mock.assert_called_once()
+        monitor.rc.send_text.assert_called_once_with(11, "1\r")
+
+    @patch("kitty_tab_monitor.monitor.decide", return_value=(decision, None))
+    def test_human_completion_menu_is_not_a_tool_approval(self, decide_mock):
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        screen = (
+            "I need you to finish the hardware setup first.\n\nDo you want to proceed?\n"
+            "❯ 1. Yes, setup is done\n  2. Not yet"
+        )
+
+        monitor._handle(
+            {"window_id": 11, "tab_id": 4}, WindowState(),
+            signature(screen, monitor.cfg.capture_lines), screen, "agent",
+        )
+
+        decide_mock.assert_not_called()
+        monitor.rc.send_text.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.decide", return_value=(decision, None))
+    def test_completed_wait_and_old_handoff_do_not_hold_a_new_menu(self, decide_mock):
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        screen = (
+            "I need you to finish the hardware setup first.\n"
+            "❯ Hardware setup is ready.\n"
+            "I was waiting for the build to finish, but it passed.\n"
+            "Do you want to proceed?\n❯ 1. Yes, show the results\n  2. No"
+        )
+        monitor.rc.get_text.return_value = screen
+
+        monitor._handle(
+            {"window_id": 11, "tab_id": 4}, WindowState(),
+            signature(screen, monitor.cfg.capture_lines), screen, "agent",
+        )
+
+        decide_mock.assert_called_once()
+        monitor.rc.send_text.assert_called_once_with(11, "1\r")
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_explicit_user_confirmation_in_new_turn_is_reviewable(self, decide_mock):
+        decide_mock.return_value = ({
+            **self.decision, "text_to_send": "", "reason": "user confirmed prerequisites",
+        }, None)
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        monitor.rc.ls.return_value = self.window_listing()
+        screen = (
+            "I need you to complete the hardware setup first.\n"
+            "✻ Worked for 4s · done\n"
+            "❯ Hardware setup is complete; I checked both devices.\n"
+            "Thanks for confirming the setup. Start the local test now?\n"
+            "✻ Worked for 4s · done\n❯ yes\nauto mode on · for agents"
+        )
+        monitor.rc.get_text.return_value = screen
+        monitor.rc.get_text_with_cursor.return_value = (screen, (6, 3))
+
+        monitor.tick()
+        monitor.tick()
+
+        decide_mock.assert_called_once()
+        self.assertIn("Thanks for confirming", decide_mock.call_args.args[2])
+        self.assertNotIn("I need you to", decide_mock.call_args.args[2])
+        monitor.rc.send_text.assert_called_once_with(11, "yes\r")
 
     @patch("kitty_tab_monitor.monitor.decide")
     def test_workspace_file_edit_selects_one_time_yes(self, decide_mock):

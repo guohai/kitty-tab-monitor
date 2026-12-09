@@ -84,7 +84,14 @@ best safe choice, and sends that choice to the exact kitty window.
 - Detect question punctuation and sequential choices (`A/B/C` or a repeated Unicode prefix with
   `1/2/3`) structurally. Do not require a hardcoded natural-language name for an approach list.
 - Handle recognized short continuation answers on the newest Claude/Codex input line locally.
-  Do not send this unambiguous state to the LLM; older transcript input lines must never qualify.
+  Bare unambiguous answers need no LLM call, but when a preceding completed turn is visible,
+  evaluate the answer against that turn; older transcript input lines must never qualify.
+- Never invent completion of work required from the user or anyone else. Hold clear external
+  handoffs locally, and apply the same prerequisite policy through the LLM in every language.
+  Suggested replies, drafts, instructions, planned or failed tool calls, and partial success
+  are not completion evidence. Continue only after actual successful tool results establish
+  all prerequisites or an explicit user confirmation already appears in the transcript.
+  Safe tool/edit approvals that let the agent do the work remain separate from claiming success.
 - Allow additional languages and output formats through `extra_decision_patterns`,
   `extra_password_patterns`, `extra_running_patterns`, and `extra_continuation_values`.
   These extensions only widen local detection; they never bypass LLM or guard safety checks.

@@ -10,11 +10,16 @@ import time
 from . import __build_date__, __version__
 from .detector import (
     StabilityTracker,
+    _AGENT_DECISION_QUESTION,
+    _AGENT_OUTPUT_BOUNDARY,
+    _SHELL_READY_PROMPT,
+    _stable_tail,
     _tail,
     decision_signature,
     interaction_surface,
     _structural_command_header,
     _structural_command_tail,
+    _TMUX_STATUS_LINE,
     looks_like_auto_mode_failure,
     looks_like_classifier_retry_offer,
     looks_like_decision,
@@ -50,6 +55,25 @@ _CLAUDE_MODE_FOOTER = re.compile(
 _AUTO_MODE_ON = re.compile(r"(?im)\bauto mode on\b")
 _MANUAL_MODE_ON = re.compile(r"(?im)\bmanual mode on\b")
 _TRANSIENT_MODEL_RETRY_DELAYS = (5 * 60.0, 10 * 60.0, 30 * 60.0)
+_TRANSIENT_MODEL_RESULT_GRACE_SECONDS = 60.0
+_RETRY_ENTER_DELAY_SECONDS = 0.25
+_RETRY_UI_LINE = re.compile(
+    r"(?i)^\s*(?:"
+    r"\?\s+for shortcuts\b[^\r\n]*|"
+    r"(?:\u26a0\ufe0f?\s*)?\d+\s+warnings?\s*[\u00b7-]\s*f2 to view|"
+    r"\d+\s+background terminals?\s+running\s*[\u00b7-]\s*"
+    r"/ps to view\s*[\u00b7-]\s*/stop to close"
+    r")\s*$"
+)
+_RETRY_INPUT_FOOTER = re.compile(
+    r"(?i)^\s*(?:"
+    r"[─━═┄┅-]{3,}|"
+    r"(?:auto mode|manual mode|plan mode|accept edits) on\b.*|"
+    r"← for agents\b.*|"
+    r"[\w.-]+\s+(?:minimal|low|medium|high|xhigh|max|ultra)\s+·\s+(?:[/~]|[A-Z]:\\).*"
+    r")\s*$"
+)
+_CODEX_EMPTY_PLACEHOLDER = "Ask Codex to do anything"
 _COMMAND_BODY_LINE = re.compile(r"^\s*│\s?(?P<body>.*)$", re.M)
 _CODEX_COMMAND_LINE = re.compile(r"^\s*\$\s+(?P<body>\S.*)$")
 _APPROVAL_FIRST_OPTION = re.compile(r"^\s*[❯›▶→➤>]\s*1[.)]?\s+", re.I)
@@ -86,6 +110,23 @@ _ADB_PAIRING_REQUEST = re.compile(
 )
 _ADB_PAIRING_SUCCESS = re.compile(
     r"(?im)^\s*Successfully paired to\s+\S+"
+)
+_EXTERNAL_HANDOFF_REQUEST = re.compile(
+    r"(?is)(?:"
+    r"\b(?:tell me|let me know|notify me|ping me|report back|come back|reply)\b"
+    r"\s+(?:when|once|after)\b|"
+    r"\b(?:and|then)\s+(?:tell me|let me know|report back|notify me)\b|"
+    r"\b(?:once|after|until)\s+(?:you|someone|somebody|they|the user|"
+    r"the operator|the reviewer|the admin|the team)\b|"
+    r"\b(?:need|needs|require|requires)\s+(?:you|someone|somebody|"
+    r"the user|the operator|the reviewer|the admin|the team)\s+to\b|"
+    r"(?:^|\n|\b(?:i'm|i am|we're|we are|it's|it is)\s+)\s*"
+    r"(?:waiting|blocked|on hold)\s+(?:for|until)\s+"
+    r"(?:you|your|someone|somebody|the user|the operator|the reviewer|the admin|the team)\b|"
+    r"\b(?:manual|human|physical|external|third.party)\s+"
+    r"(?:action|operation|intervention|confirmation|approval|step|work)\b|"
+    r"\b(?:ask|have)\s+(?:someone|somebody|your\s+\w+|the\s+\w+)\s+to\b"
+    r")"
 )
 
 
@@ -380,11 +421,11 @@ class Monitor:
 
     @staticmethod
     def _cursor_starts_suggestion(
-        text: str, cursor: tuple[int, int] | None
+        text: str, cursor: tuple[int, int] | None, *, require_claude: bool = True
     ) -> bool:
         if cursor is None:
             return False
-        if not _CLAUDE_MODE_FOOTER.search(text):
+        if require_claude and not _CLAUDE_MODE_FOOTER.search(text):
             return False
         row, column = cursor
         lines = text.splitlines()
@@ -393,6 +434,11 @@ class Monitor:
         line = lines[row - 1]
         prefix = _INPUT_PROMPT_PREFIX.match(line)
         if prefix is None or column - 1 != prefix.end():
+            return False
+        if not require_claude and (
+            _MENU_OPTION_VALUE.match(line[prefix.end():])
+            or any(_INPUT_PROMPT_LINE.fullmatch(later) for later in lines[row:])
+        ):
             return False
         return bool(line[prefix.end():].strip())
 
@@ -422,9 +468,23 @@ class Monitor:
         }
 
     @staticmethod
-    def _latest_input_is_empty(text: str) -> bool:
+    def _retry_prompt(text: str) -> re.Match | None:
+        """Require a single input row followed only by recognizable terminal UI."""
         prompts = list(_INPUT_PROMPT_LINE.finditer(text))
-        return bool(prompts and not prompts[-1].group("value").strip())
+        if not prompts:
+            return None
+        prompt = prompts[-1]
+        for line in text[prompt.end():].splitlines():
+            if (line.strip() and not _RETRY_INPUT_FOOTER.fullmatch(line)
+                    and not _RETRY_UI_LINE.fullmatch(line)
+                    and not _TMUX_STATUS_LINE.match(line.lstrip())):
+                return None
+        return prompt
+
+    @staticmethod
+    def _latest_input_is_empty(text: str) -> bool:
+        prompt = Monitor._retry_prompt(text)
+        return prompt is not None and not prompt.group("value").strip()
 
     @staticmethod
     def _active_input_value(text: str, capture_lines: int) -> str | None:
@@ -466,6 +526,57 @@ class Monitor:
             _ADB_PAIRING_REQUEST.search(surface)
             and not _ADB_PAIRING_SUCCESS.search(surface)
         )
+
+    @staticmethod
+    def _prerequisite_context(surface: str) -> str:
+        # Suggested replies are not evidence that anyone performed the work.
+        context = surface.split(_GHOST_SUGGESTION_METADATA, 1)[0]
+        prompts = list(_INPUT_PROMPT_LINE.finditer(context))
+        if prompts:
+            context = context[:prompts[-1].start()]
+        return context.strip()
+
+    def _adjacent_menu_context(self, surface: str, visible_text: str) -> str:
+        question = surface.split("\n", 1)[0]
+        if not _AGENT_DECISION_QUESTION.search(question):
+            return ""
+        lines = _stable_tail(visible_text, self.cfg.capture_lines).splitlines()
+        for index in range(len(lines) - 1, -1, -1):
+            if lines[index] == question:
+                break
+        else:
+            return ""
+        # Keep only the paragraph next to the active question, in the same turn.
+        end = index
+        if end > 0 and not lines[end - 1].strip():
+            end -= 1
+        start = end
+        while start > 0:
+            line = lines[start - 1]
+            if (not line.strip() or _INPUT_PROMPT_LINE.fullmatch(line)
+                    or _SHELL_READY_PROMPT.match(line) or _AGENT_OUTPUT_BOUNDARY.match(line)
+                    or _AGENT_DECISION_QUESTION.search(line)):
+                break
+            start -= 1
+        return "\n".join(lines[start:end])
+
+    def _prerequisite_hold_reason(self, surface: str, visible_text: str) -> str:
+        # Approving a tool/edit lets the agent do work; it does not attest it is done.
+        has_menu = any(_APPROVAL_FIRST_OPTION.match(line) for line in surface.splitlines())
+        if has_menu and (
+            self._command_approval_has_body(surface)
+            or self._command_approval_has_visible_tail(surface)
+            or _FILE_EDIT_APPROVAL_QUESTION.search(surface)
+        ):
+            return ""
+        context = self._prerequisite_context(surface)
+        if has_menu:
+            context = self._adjacent_menu_context(surface, visible_text) + "\n" + context
+        if self._manual_adb_pairing_pending(context):
+            return "manual adb pairing pending"
+        if _EXTERNAL_HANDOFF_REQUEST.search(context):
+            return "external prerequisite needs real completion"
+        return ""
 
     @staticmethod
     def _local_file_edit_decision(text: str):
@@ -627,17 +738,18 @@ class Monitor:
             previous_sig = previous.last_sig if previous else ""
             st, sig = self.tracker.update(wid, text)
             remote_down = remote_connection_unresponsive(w, text)
+            failure_text = (
+                "" if remote_down else self._transient_model_failure_text(wid, text, sig)
+            )
             running_task = has_running_task(
                 w,
-                text,
+                failure_text or text,
                 self.extra_decision_patterns,
                 self.extra_password_patterns,
                 self.extra_running_patterns,
             )
             paused = self.tracker.is_paused(st)
-            transient_model_failure = looks_like_transient_agent_model_failure(
-                text, self.cfg.capture_lines
-            )
+            transient_model_failure = bool(failure_text)
             retry_owned = self._recover_transient_model_failure(
                 w,
                 st,
@@ -646,6 +758,7 @@ class Monitor:
                 running_task=running_task,
                 paused=paused,
                 remote_down=remote_down,
+                failure_text=failure_text,
             )
             was_pending = self.pending_work.get(wid, False)
             self.running_tasks[wid] = running_task
@@ -774,6 +887,101 @@ class Monitor:
             self.transient_model_retries.pop(wid, None)
         self._sync_transient_model_retry_hold()
 
+    def _transient_model_failure_text(self, wid: int, text: str, sig: str) -> str:
+        prompt = self._retry_prompt(text)
+        if prompt is None:
+            return ""
+        value = prompt.group("value").strip()
+        if not value:
+            return text if looks_like_transient_agent_model_failure(text, self.cfg.capture_lines) else ""
+        if value != _CODEX_EMPTY_PLACEHOLDER:
+            return ""
+        candidate = text[:prompt.start("value")] + text[prompt.end("value"):]
+        if not looks_like_transient_agent_model_failure(candidate, self.cfg.capture_lines):
+            return ""
+
+        # A nonempty input owns the screen unless the cursor confirms that its
+        # visible text is only a placeholder. Never infer this from its wording.
+        try:
+            cursor_text, cursor = self.rc.get_text_with_cursor(wid, preserve_wrapped_lines=True)
+        except Exception:  # noqa: BLE001 - missing metadata cannot authorize retry
+            return ""
+        cursor_prompt = self._retry_prompt(cursor_text)
+        if (cursor_prompt is None or cursor_prompt.group("value").strip() != value
+                or not self._cursor_starts_suggestion(cursor_text, cursor, require_claude=False)):
+            return ""
+        lines = cursor_text.splitlines()
+        row, _column = cursor
+        prefix = _INPUT_PROMPT_PREFIX.match(lines[row - 1])
+        lines[row - 1] = lines[row - 1][:prefix.end()]
+        candidate = "\n".join(lines)
+        if (not looks_like_transient_agent_model_failure(candidate, self.cfg.capture_lines)
+                or not self._target_still_matches(wid, sig)):
+            return ""
+        return candidate
+
+    def _retry_context_signature(self, text: str) -> str | None:
+        prompt = self._retry_prompt(text)
+        if prompt is None:
+            return None
+        neutral = text[:prompt.start("value")] + text[prompt.end("value"):]
+        lines = []
+        for line in neutral.splitlines():
+            if not line.strip() or _RETRY_UI_LINE.fullmatch(line):
+                continue
+            if _TMUX_STATUS_LINE.match(line.lstrip()):
+                # Unlike the ordinary screen hash, retain tmux target labels.
+                line = "tmux target: " + re.sub(
+                    r"\b\d{1,2}:\d{2}(?::\d{2})?\b", "<clock>", line,
+                )
+            lines.append(line.rstrip())
+        return signature("\n".join(lines), self.cfg.capture_lines)
+
+    def _submit_retry(self, wid: int, text: str) -> bool:
+        def stopped(reason):
+            details = self._log_details("retry", "retry (not submitted)", reason)
+            self.log(f"[win {wid}] retry not submitted :: {details}")
+            return False
+
+        prompt = self._retry_prompt(text)
+        if prompt is None or prompt.group("value").strip() not in ("", _CODEX_EMPTY_PLACEHOLDER):
+            return False
+        expected_context = self._retry_context_signature(text)
+        if not self.rc.send_text(wid, "retry"):
+            return stopped("retry text transport failed")
+
+        # Let the agent finish its paste burst before sending a real Enter key.
+        time.sleep(_RETRY_ENTER_DELAY_SECONDS)
+        try:
+            cursor_text, cursor = self.rc.get_text_with_cursor(wid, preserve_wrapped_lines=True)
+        except Exception:  # noqa: BLE001 - never submit without checking our input
+            return stopped("retry cursor metadata unavailable")
+        if cursor is None:
+            return stopped("retry cursor metadata unavailable")
+        lines = cursor_text.splitlines()
+        row, column = cursor
+        if row < 1 or row > len(lines):
+            return stopped("retry cursor row outside screen")
+        current = _INPUT_PROMPT_LINE.fullmatch(lines[row - 1])
+        if (current is None or current.group("value").rstrip() != "retry"
+                or column - 1 != current.start("value") + len("retry")
+                or any(_INPUT_PROMPT_LINE.fullmatch(line) for line in lines[row:])
+                or self._retry_prompt(cursor_text) is None):
+            return stopped("retry input changed before Enter")
+        try:
+            final = self.rc.get_text(wid, extent="screen")
+        except Exception:  # noqa: BLE001 - a missing target must never receive Enter
+            return stopped("retry context unavailable before Enter")
+        final_prompt = self._retry_prompt(final)
+        if (final_prompt is None or final_prompt.group("value").rstrip() != "retry"
+                or looks_like_pager(final)
+                or looks_like_password(final, self.cfg.capture_lines, self.extra_password_patterns)
+                or self._retry_context_signature(final) != expected_context):
+            return stopped("retry context changed before Enter")
+        if not self.rc.send_key(wid, "enter"):
+            return stopped("retry Enter transport failed")
+        return True
+
     def _recover_transient_model_failure(
         self,
         w,
@@ -784,15 +992,17 @@ class Monitor:
         running_task: bool,
         paused: bool,
         remote_down: bool,
+        failure_text: str | None = None,
     ) -> bool:
         """Retry transient agent model failures on a bounded local schedule."""
         wid, tab_id = w["window_id"], w["tab_id"]
-        failure = looks_like_transient_agent_model_failure(
-            text, self.cfg.capture_lines
-        )
+        if failure_text is None:
+            failure_text = self._transient_model_failure_text(wid, text, sig)
+        failure = bool(failure_text)
         state = self.transient_model_retries.get(wid)
 
-        if remote_down:
+        if (remote_down or looks_like_pager(text) or looks_like_password(
+                failure_text or text, self.cfg.capture_lines, self.extra_password_patterns)):
             if state is not None:
                 self.transient_model_retries.pop(wid, None)
                 self._sync_transient_model_retry_hold()
@@ -801,7 +1011,7 @@ class Monitor:
         if state is None:
             if not failure:
                 return False
-            if not paused:
+            if not paused or running_task:
                 return True
             now = time.monotonic()
             state = {
@@ -815,7 +1025,7 @@ class Monitor:
             self.transient_model_retries[wid] = state
             self._sync_transient_model_retry_hold()
             details = self._log_details(
-                _tail(interaction_surface(text, self.cfg.capture_lines), 8),
+                _tail(interaction_surface(failure_text, self.cfg.capture_lines), 8),
                 "none",
                 "transient model failure; retry in 5m",
             )
@@ -837,20 +1047,22 @@ class Monitor:
             self._sync_transient_model_retry_hold()
             return False
 
-        if not paused:
+        if not paused or running_task:
             return True
 
         now = time.monotonic()
         if state["awaiting_result"]:
             same_occurrence = sig == state["error_sig"] and not state["saw_change"]
-            if same_occurrence:
+            # Some agents redraw an identical error, even after processing retry.
+            # A stable, idle failure must not hold the retry sequence forever.
+            if same_occurrence and now < state["result_deadline"]:
                 return True
             if state["attempts"] >= len(_TRANSIENT_MODEL_RETRY_DELAYS):
                 state["exhausted"] = True
                 self.pending_work[wid] = False
                 self._sync_transient_model_retry_hold()
                 details = self._log_details(
-                    _tail(interaction_surface(text, self.cfg.capture_lines), 8),
+                    _tail(interaction_surface(failure_text, self.cfg.capture_lines), 8),
                     "none",
                     "transient model failure persisted after 3 retries",
                 )
@@ -867,7 +1079,7 @@ class Monitor:
                 "saw_change": False,
             })
             details = self._log_details(
-                _tail(interaction_surface(text, self.cfg.capture_lines), 8),
+                _tail(interaction_surface(failure_text, self.cfg.capture_lines), 8),
                 "none",
                 f"transient model failure; retry in {delay / 60:g}m",
             )
@@ -876,7 +1088,7 @@ class Monitor:
 
         if now < state["next_retry_at"]:
             return True
-        if not self._latest_input_is_empty(text):
+        if not self._latest_input_is_empty(failure_text):
             self.transient_model_retries.pop(wid, None)
             self._sync_transient_model_retry_hold()
             return False
@@ -888,22 +1100,24 @@ class Monitor:
 
         attempt = state["attempts"] + 1
         details = self._log_details(
-            _tail(interaction_surface(text, self.cfg.capture_lines), 8),
+            _tail(interaction_surface(failure_text, self.cfg.capture_lines), 8),
             "retry + Enter",
             f"transient model failure retry {attempt}/3",
         )
         if self.cfg.dry_run:
             ok = True
             self.log(
-                f"[win {wid}] DRY-RUN: would send 'retry\\r' without changing "
+                f"[win {wid}] DRY-RUN: would send retry + Enter without changing "
                 f"focus :: {details}"
             )
         else:
             if not self._target_still_matches(wid, sig):
                 return True
-            ok = self.rc.send_text(wid, "retry\r")
+            if failure_text != text and not self._transient_model_failure_text(wid, text, sig):
+                return True
+            ok = self._submit_retry(wid, text)
             self.log(
-                f"[win {wid}] {'SENT' if ok else 'SEND FAILED'} 'retry\\r' "
+                f"[win {wid}] {'SENT' if ok else 'SEND FAILED'} retry + Enter "
                 f"(focus_changed=False) :: {details}"
             )
         if ok:
@@ -912,6 +1126,7 @@ class Monitor:
                 "next_retry_at": 0.0,
                 "error_sig": sig,
                 "awaiting_result": True,
+                "result_deadline": now + _TRANSIENT_MODEL_RESULT_GRACE_SECONDS,
                 "saw_change": False,
             })
             st.last_action_ts = now
@@ -957,14 +1172,14 @@ class Monitor:
                     "signature": sig,
                 }
                 self.log(
-                    f"[win {wid}] DRY-RUN: would send 'retry\\r' without changing "
+                    f"[win {wid}] DRY-RUN: would send retry + Enter without changing "
                     f"focus :: {details}"
                 )
                 return True
 
             if not self._target_still_matches(wid, sig):
                 return True
-            ok = self.rc.send_text(wid, "retry\r")
+            ok = self._submit_retry(wid, text)
             if ok:
                 self.classifier_retry_recoveries[wid] = {
                     "phase": "handled",
@@ -975,7 +1190,7 @@ class Monitor:
                 self.guard.record_action()
                 self.awake.renew()
             self.log(
-                f"[win {wid}] {'SENT' if ok else 'SEND FAILED'} 'retry\\r' "
+                f"[win {wid}] {'SENT' if ok else 'SEND FAILED'} retry + Enter "
                 f"(focus_changed=False) :: {details}"
             )
             return True
@@ -1087,20 +1302,25 @@ class Monitor:
             self.extra_continuation_values,
             self.cfg.capture_lines,
         )
+        if decision is not None:
+            tail = self._pending_input_surface(text, self.cfg.capture_lines) or tail
+            context = self._prerequisite_context(tail)
+            if context:
+                # A short answer can still assert completion of an arbitrary
+                # external task. Have the model evaluate the preceding turn too.
+                decision = None
         if decision is None:
             decision = self._local_file_edit_decision(text)
         err = None
-        suggested_input = (
-            decision is not None or _GHOST_SUGGESTION_METADATA in tail
-        )
-        if suggested_input and self._manual_adb_pairing_pending(tail):
+        hold_reason = self._prerequisite_hold_reason(tail, text)
+        if hold_reason:
             decision = {
                 "is_waiting": True,
                 "action": "none",
                 "text_to_send": "",
                 "press_enter": False,
                 "confidence": 1.0,
-                "reason": "manual adb pairing pending",
+                "reason": hold_reason,
             }
         elif decision is None:
             decision, err = decide(

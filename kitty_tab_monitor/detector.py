@@ -100,6 +100,11 @@ _AUTO_MODE_FAILURE = re.compile(
 
 _TRANSIENT_AGENT_MODEL_FAILURES = (
     re.compile(
+        r"(?im)^[^\S\r\n]*(?:[●■⚠]\s*)?"
+        r"(?:(?:api\s+)?error\s*:\s*)?"
+        r"(?:the\s+)?selected\s+model\s+is\s+(?:currently\s+)?at\s+capacity\b"
+    ),
+    re.compile(
         r"(?is)(?:^|\n)\s*(?:[●■]\s*)?"
         r"(?:api\s+error|error|unexpected\s+status)\s*:?\s*"
         r"(?:429|5\d\d)\b.{0,1000}?"
@@ -681,11 +686,6 @@ def looks_like_classifier_retry_offer(text: str, n: int = 40) -> bool:
     blocked = any(pattern.search(tail) for pattern in _CLASSIFIER_BLOCKED_PATTERNS)
     offered = any(pattern.search(tail) for pattern in _RETRY_OFFER_PATTERNS)
     return blocked and offered
-
-
-def looks_like_auto_mode_rate_limit(text: str, n: int = 20) -> bool:
-    """Backward-compatible name for the original failure detector."""
-    return looks_like_auto_mode_failure(text, n)
 
 
 @dataclass

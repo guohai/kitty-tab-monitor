@@ -141,6 +141,10 @@ class PromptTests(unittest.TestCase):
         self.assertIn("bottom-most Claude input line", system_prompt)
         self.assertIn("ghost suggestion", system_prompt)
         self.assertIn("cursor-confirmed Claude ghost suggestion", system_prompt)
+        self.assertIn("from the user or anyone else", system_prompt)
+        self.assertIn("Never invent a completion report", system_prompt)
+        self.assertIn("all required prerequisites", system_prompt)
+        self.assertIn("A failed tool call is not completion", system_prompt)
         self.assertIn("command begins above captured screen", system_prompt)
         self.assertIn("Never claim the full command is visible", system_prompt)
         self.assertIn("pager or diff view is passive content", system_prompt)
@@ -215,6 +219,8 @@ class PromptTests(unittest.TestCase):
         system_prompt = request["messages"][0]["content"]
         self.assertTrue(system_prompt.startswith("Custom safety policy."))
         self.assertIn("Treat auto-mode options as unavailable", system_prompt)
+        self.assertIn("Never invent a completion report", system_prompt)
+        self.assertIn("all required prerequisites", system_prompt)
 
     @patch("kitty_tab_monitor.llm._post_stream")
     def test_retries_blank_model_response_without_json_mode(self, post_stream):

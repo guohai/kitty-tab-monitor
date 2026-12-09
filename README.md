@@ -45,7 +45,8 @@ automatically when its owner stops or exits, so stale lock files do not block st
    Traditional Chinese, Spanish, French, German, Portuguese, Japanese, and Korean. Question
    punctuation and three or more sequential choices such as `A/B/C` or any repeated Unicode
    label followed by `1/2/3` are recognized structurally across languages. A short continuation answer on the
-   newest input line is handled locally without an LLM call. A longer cursor-confirmed Claude
+   newest input line is recognized locally. When a preceding completed turn is visible, even
+   a short answer is evaluated against that turn before submission. A longer cursor-confirmed Claude
    ghost suggestion is paired with the completed turn and sent to the LLM once; typed user input
    is not. Numbered prose and status lists
    are not treated as menus without additional decision evidence. Pager and diff views are
@@ -57,6 +58,14 @@ automatically when its owner stops or exits, so stale lock files do not block st
    the same command and choice menu is not sent again because surrounding status UI changed.
    A failed LLM request also consumes that unchanged decision surface; a genuinely new
    command, menu, or question remains eligible.
+   Requests for real work by the user or another person are not permission prompts. Clear
+   handoffs are held locally; the LLM also checks for external prerequisites in any language.
+   Neither suggested text nor an unsubmitted draft proves that work happened. The monitor
+   never claims settings were changed, a device was operated, another person finished work,
+   or required information was obtained just to keep a task moving. Continuation requires
+   actual successful tool results for all prerequisites or an explicit user confirmation
+   already in the transcript. Missing, partial, failed, or ambiguous evidence means hold.
+   Safe tool/file approvals can still proceed so the agent can actually perform the work.
 6. **Act** — `kitty @ send-text --match id:<window>` types the answer (+ Enter) directly
    into the target window without changing the active OS window, kitty tab, or pane. For
    Enter-only responses, cursor-aware capture detects approved Claude ghost suggestions and
@@ -76,13 +85,28 @@ screen capture confirms manual mode and an empty input line, it submits `retry` 
 window without changing focus or calling the LLM.
 
 When any supported terminal agent reports a retryable model/account-capacity failure, the
-monitor handles it locally without asking the LLM. It waits 5 minutes before the first
-`retry`, then waits 10 minutes after a repeated failure, then 30 minutes before the third and
-final retry. When keep-awake is enabled, the shared inhibitor stays active throughout this
+monitor handles it locally without asking the LLM. This includes messages such as
+`Selected model is at capacity`, even without an error prefix or HTTP status code.
+Codex's `Ask Codex to do anything` placeholder counts as empty input when kitty
+reports the cursor at its start. Additional draft lines block retry, even if the
+first line is blank. The monitor rechecks the input immediately before retrying.
+It types `retry` without a newline, waits briefly for paste handling to settle, and
+sends a separate native Enter key to the same window. Before Enter, it verifies
+that the input still contains only `retry` and the cursor is at its end. A changed
+draft, task, or tmux target cancels submission; typing-related shortcut hints,
+warning badges, background-terminal counters, and clock updates do not.
+A failed submission never appends another `retry`.
+If submission is withheld, the log identifies whether input, cursor metadata,
+screen context, or the Enter transport failed.
+It waits 5 minutes before the first `retry`, then waits 10 minutes after a repeated failure,
+then 30 minutes before the third and final retry. When keep-awake is enabled, the shared inhibitor stays active throughout this
 bounded sequence. If the third retry returns another matching failure, no further retries are
 sent and the retry hold is released; activity from unrelated tabs still keeps its normal lease.
 Permanent failures such as invalid model IDs, authentication errors, and `404 model_not_found`
 are never retried automatically.
+If an agent redraws the exact same capacity error after a retry, the monitor waits
+up to one minute for visible progress before scheduling the next attempt or
+stopping after the third. It never sends a retry while the task is visibly running.
 
 Keep-awake is disabled by default and can be enabled with `--keep-awake` or in
 `config.json`. The monitor owns at most one inhibitor process, even if the screen changes
@@ -193,6 +217,9 @@ content. Focus the agent's text input and press the shortcut. Wait for the
 remote paths to appear, add your question, and press Enter yourself. Paths with
 spaces or shell metacharacters are quoted; multiple paths are pasted together
 without newline or Enter. Copied files take priority over any image preview.
+Existing drafts are supported: leave the cursor at the desired insertion point,
+including on wrapped or multiline input rows. The helper inserts the paths there
+without clearing the draft; you do not need to move to the first line.
 Plain clipboard text (even a filesystem path) is not treated as a file.
 Folders and other non-regular files are rejected; zip a folder first. Filenames
 with control characters are rejected to keep the pasted paths safe. Files are
@@ -200,9 +227,14 @@ transferred unchanged, but the agent needs suitable tools to analyze their forma
 macOS notifications report completion or errors. Details are saved in
 `~/.local/share/kitty-tab-monitor/clipboard-upload.log`. A connection or input
 change during upload leaves the file uploaded but skips the paste; its path is
-included in the notification and log. Keep the intended remote tmux pane on the
-same input while transferring. The helper compares the visible input frame;
-it does not track remote tmux pane IDs or paths inside containers.
+included in the notification and log. The helper checks the whole visible draft
+and cursor position, so keep the intended remote tmux pane on the same input
+without editing or moving the cursor while transferring. It does not track remote
+tmux pane IDs or paths inside containers.
+The target check ignores process metadata ordering, cwd bookkeeping, recognized
+UI timers, context counters, tmux clocks, and the Codex spinner in tmux titles.
+If a safety check skips the paste, its reason distinguishes an SSH destination
+change, a foreground session change, and an input or cursor change.
 
 When an SSH destination cannot be recovered from process metadata, explicitly
 associate that kitty pane with an SSH alias (run locally for that window ID):

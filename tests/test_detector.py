@@ -518,6 +518,29 @@ class StabilityTests(unittest.TestCase):
             with self.subTest(screen=screen):
                 self.assertFalse(looks_like_transient_agent_model_failure(screen))
 
+    def test_selected_model_at_capacity_does_not_require_status_or_retry_hint(self):
+        screens = (
+            "Selected model is at capacity\n\n›",
+            "■ Selected model is at capacity. Please try again later.\n\n›",
+            "⚠ The selected model is currently at capacity\n\n❯",
+            "API Error: Selected model is at capacity\n\n❯",
+        )
+        for screen in screens:
+            with self.subTest(screen=screen):
+                self.assertTrue(looks_like_transient_agent_model_failure(screen))
+
+    def test_capacity_message_in_user_input_or_older_turn_is_not_retried(self):
+        screens = (
+            "› Explain the message Selected model is at capacity",
+            "The documentation describes 'Selected model is at capacity'.\n\n›",
+            "Selected model is at capacity\nuser@host:~/project$ git status",
+            "› retry\nSelected model is at capacity\n› continue\n"
+            "● Done successfully.\n✻ Worked for 2s · done\n❯",
+        )
+        for screen in screens:
+            with self.subTest(screen=screen):
+                self.assertFalse(looks_like_transient_agent_model_failure(screen))
+
     def test_new_shell_prompt_supersedes_old_transient_model_failure(self):
         screen = (
             "API Error: 500 No available accounts support the requested model. "

@@ -28,6 +28,22 @@ _AVOID_AUTO_MODE_POLICY = (
     "mode. Treat auto-mode options as unavailable and continue with the best safe "
     "persistent or one-time non-auto approval."
 )
+_EXTERNAL_PREREQUISITE_POLICY = """- Distinguish permission to perform work from a report that work is complete. If continuation \
+depends on an action, observation, information, or approval from the user or anyone else, hold \
+with is_waiting=true, action="none", text_to_send="", and press_enter=false until there is \
+actual evidence of completion. This applies to any external prerequisite, not just browser \
+settings: device operations, account setup, logins, physical tests, another person's work, \
+reviews, and unavailable information are examples. Never invent a completion report or submit \
+"done", "yes", "continue", or a suggested reply that falsely implies the prerequisite is met.
+- A ghost suggestion, an unsubmitted draft, instructions, a planned tool call, hypothetical \
+success, unrelated success, or success on only some required steps is not completion evidence. \
+A failed tool call is not completion. Continue only when actual successful tool results establish \
+all required prerequisites, or the user has already explicitly confirmed them in the transcript. \
+If evidence is missing, truncated, or ambiguous, hold for human review; never guess.
+- A safe approval that lets the agent run a tool to do the required work is different from \
+claiming it has already happened. Approve such a tool action under the normal safety rules, \
+but wait for its successful result before accepting a completion reply. Apply this rule to \
+short answers, ordinary questions, menus, and ghost suggestions in every language."""
 
 # Fallbacks used only when config.json supplies no system_prompt / user_prompt_template.
 DEFAULT_SYSTEM_PROMPT = """You are an automation controller for the kitty terminal.
@@ -54,9 +70,10 @@ Simplified Chinese, Traditional Chinese, Spanish, French, German, Portuguese, Ja
 and Korean, but do not assume other languages are non-interactive. Apply identical safety \
 rules regardless of language and send the exact option key or short word the terminal expects.
 - A bottom-most Claude input line containing a short continuation answer such as \
-"continue", "yes", "继续", "繼續", or "continuar" is waiting to be submitted even when \
-it is not phrased as a question. Return an Enter-only type action; the controller handles \
-whether the visible text is typed input or a ghost suggestion.
+"continue", "yes", "继续", "繼續", or "continuar" is a continuation candidate even when \
+it is not phrased as a question. Evaluate it against the preceding completed turn and the \
+external-prerequisite rules. Only if safe, return an Enter-only type action; the controller \
+handles whether the visible text is typed input or a ghost suggestion.
 - When [Controller metadata: cursor-confirmed Claude ghost suggestion] appears, the following \
 Claude input is visible suggested text, not text in the input buffer. Evaluate that suggestion \
 against the preceding completed turn. If using it is safe and keeps the task moving, return an \
@@ -134,7 +151,7 @@ is_waiting=true so a human can review it.
 - Resolve relative file paths from Current directory. If a path is ambiguous and might \
 be outside the Workspace, hold for human review.
 - Never output long shell commands. text_to_send is a menu selection or a single short word.
-"""
+""" + "\n" + _EXTERNAL_PREREQUISITE_POLICY
 
 DEFAULT_USER_TEMPLATE = (
     "Tab title: {tab_title}\n\n"
@@ -318,6 +335,8 @@ def decide(
         system = system.replace(_AUTO_MODE_POLICY_TOKEN, auto_mode_policy)
     else:
         system += "\n- Controller auto-mode preference: " + auto_mode_policy
+    if _EXTERNAL_PREREQUISITE_POLICY not in system:
+        system += "\n" + _EXTERNAL_PREREQUISITE_POLICY
     template = (cfg.user_prompt_template or "").strip() or DEFAULT_USER_TEMPLATE
     values = {
         "tab_title": tab_title,
