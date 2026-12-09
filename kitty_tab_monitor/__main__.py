@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from .config import Config
+from .locking import FileLock, monitor_lock_path
 from .monitor import Monitor
 
 
@@ -114,16 +115,26 @@ def main() -> None:
         sys.exit(2)
 
     mon = Monitor(cfg, log)
-    if args.once:
-        try:
-            mon.tick()
-        finally:
-            mon.awake.close()
-        return
+    lock = None
     try:
-        mon.run()
+        if not cfg.dry_run:
+            socket = mon.rc.socket or mon.rc._discover_socket()
+            mon.rc.socket = cfg.kitty_socket = socket
+            lock = FileLock(str(monitor_lock_path(socket)))
+            if not lock.acquire():
+                log(f"already running: another monitor owns {socket}; "
+                    "exiting without sending any keys")
+                return
+        if args.once:
+            mon.tick()
+        else:
+            mon.run()
     except KeyboardInterrupt:
         log("stopped")
+    finally:
+        mon.awake.close()
+        if lock is not None:
+            lock.release()
 
 
 if __name__ == "__main__":

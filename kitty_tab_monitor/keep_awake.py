@@ -19,6 +19,7 @@ from .detector import (
     looks_like_password,
 )
 from .kitty_rc import is_remote_session
+from .locking import FileLock
 
 
 _RUNNING_MARKERS = [
@@ -185,52 +186,6 @@ def _backend_command(system: str | None = None, which=None, pid: int | None = No
     return None, None
 
 
-class _LeaseLock:
-    """Single inhibitor owner across duplicate monitor processes."""
-
-    def __init__(self, path: str):
-        self.path = Path(path).expanduser()
-        self.handle = None
-
-    def acquire(self) -> bool:
-        if self.handle is not None:
-            return True
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(self.path, "a+b")
-        try:
-            if os.name == "nt":
-                import msvcrt
-                if os.fstat(handle.fileno()).st_size == 0:
-                    handle.write(b"0")
-                    handle.flush()
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except (ImportError, OSError):
-            handle.close()
-            return False
-        self.handle = handle
-        return True
-
-    def release(self) -> None:
-        if self.handle is None:
-            return
-        try:
-            if os.name == "nt":
-                import msvcrt
-                self.handle.seek(0)
-                msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
-        except (ImportError, OSError):
-            pass
-        self.handle.close()
-        self.handle = None
-
-
 class KeepAwakeLease:
     def __init__(
         self,
@@ -248,7 +203,7 @@ class KeepAwakeLease:
         self.log = logger
         self.clock = clock or time.monotonic
         self.popen = popen or subprocess.Popen
-        self.lock = lock or _LeaseLock(lock_path)
+        self.lock = lock or FileLock(lock_path)
         self.timer_factory = timer_factory or threading.Timer
         self.process = None
         self.deadline = 0.0

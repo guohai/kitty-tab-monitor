@@ -1,14 +1,11 @@
 import os
 import re
 import signal
-import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import Mock, patch
 
 from kitty_tab_monitor.keep_awake import (
     KeepAwakeLease,
-    _LeaseLock,
     _backend_command,
     has_running_task,
     remote_connection_unresponsive,
@@ -344,19 +341,6 @@ class LeaseTests(unittest.TestCase):
         self.assertEqual(
             messages, ["keep-awake unavailable: no supported OS inhibitor found"]
         )
-
-    @unittest.skipIf(os.name == "nt", "flock behavior is covered separately on Windows")
-    def test_lock_allows_only_one_owner(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            path = str(Path(temp_dir) / "keep-awake.lock")
-            first = _LeaseLock(path)
-            second = _LeaseLock(path)
-
-            self.assertTrue(first.acquire())
-            self.assertFalse(second.acquire())
-            first.release()
-            self.assertTrue(second.acquire())
-            second.release()
 
 
 class RunningTaskTests(unittest.TestCase):

@@ -9,6 +9,11 @@ window without changing focus. The [clipboard shortcut](#clipboard-files-and-ima
 saves files locally or uploads them over SSH, then pastes their paths into the
 agent's draft for you to submit.
 
+Only one action-sending monitor can run per kitty socket. Starting another copy
+prints `already running` and exits without typing; `--once` uses the same lock.
+`--dry-run` can run alongside it because it never sends input. The lock is released
+automatically when its owner stops or exits, so stale lock files do not block startup.
+
 ```
 ❯ 1. Yes            <-  tab goes idle showing this
   2. No                 monitor detects "paused + decision", asks the LLM,
