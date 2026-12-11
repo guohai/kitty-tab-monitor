@@ -201,18 +201,22 @@ class KittyRC:
         r = self._run(["send-key", "--match", f"id:{window_id}", key])
         return r.returncode == 0
 
-    def launch_focused_overlay(self, window_id: int, command: list[str]) -> bool:
-        """Open an explanation only for the window currently receiving keyboard input."""
+    def launch_focused_overlay(
+        self, window_id: int, command: list[str], *,
+        title: str = "tab-monitor shell help", wait: bool = False,
+    ) -> bool:
+        """Open an overlay for the window currently receiving keyboard input."""
         if not any(w["window_id"] == window_id and w["has_keyboard_focus"]
                    for w in iter_windows(self.ls())):
             return False
         target = f"id:{window_id} and state:focused"
         r = self._run([
-            "launch", "--type=overlay", "--title=tab-monitor shell help",
+            "launch", "--type=overlay", f"--title={title}",
             "--match", f"window_id:{window_id} and state:focused",
-            "--source-window", target, "--", *command,
-        ])
-        return r.returncode == 0
+            "--source-window", target, *(["--wait-for-child-to-exit"] if wait else []),
+            "--", *command,
+        ], timeout=86410 if wait else 8)
+        return r.returncode == 0 and (not wait or r.stdout.strip() == b"0")
 
 
 def iter_windows(ls_data: list):

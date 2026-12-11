@@ -104,6 +104,13 @@ class ClipboardFilesTests(unittest.TestCase):
                 run.return_value = output
                 clipboard_files()
 
+    @patch("kitty_tab_monitor.clipboard_upload.sys.platform", "darwin")
+    @patch("kitty_tab_monitor.clipboard_upload._run",
+           return_value=b'["file:///.file/id=6571367.37428757"]')
+    def test_unresolved_finder_reference_requests_a_fresh_copy(self, _run):
+        with self.assertRaisesRegex(ValueError, "copy it again in Finder"):
+            clipboard_files()
+
     @patch("kitty_tab_monitor.clipboard_upload.sys.platform", "linux")
     @patch("kitty_tab_monitor.clipboard_upload._run")
     def test_other_platforms_do_not_run_macos_reader(self, run):
@@ -326,12 +333,14 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(command[-2], "Genie")
         self.assertIn("stdin", run.call_args.kwargs)
 
-    def test_non_image_clipboard_is_rejected(self):
+    @patch("kitty_tab_monitor.clipboard_upload._run")
+    def test_non_image_clipboard_is_rejected(self, run):
         with tempfile.TemporaryDirectory() as temporary:
-            source = Path(temporary) / "source.txt"
-            source.write_text("not a PNG")
+            snapshot = Path(temporary) / "snapshot.png"
+            run.side_effect = lambda *args, **kwargs: snapshot.write_text("not a PNG")
             with self.assertRaisesRegex(ValueError, "PNG"):
-                capture_png(Path(temporary) / "snapshot.png", "clip2png", source)
+                capture_png(snapshot, "clip2png")
+            run.assert_called_once_with(["clip2png", str(snapshot)], timeout=15)
 
     @patch("kitty_tab_monitor.clipboard_upload._run")
     def test_generic_ssh_upload_preserves_trailing_spaces_in_filename(self, run):
@@ -615,6 +624,59 @@ class UploadTests(unittest.TestCase):
         args = build_parser().parse_args(["--file", "/tmp/report.pdf", "--file", "/tmp/page.html"])
         self.assertEqual(args.file, [Path("/tmp/report.pdf"), Path("/tmp/page.html")])
 
+    @patch("kitty_tab_monitor.clipboard_upload.show_preview")
+    def test_preview_shows_one_batch_after_a_successful_paste(self, preview):
+        rc = self.make_rc()
+        with tempfile.TemporaryDirectory() as folder:
+            sources = [Path(folder) / name for name in ("first.png", "notes.txt", "last.jpg")]
+            for source in sources:
+                source.write_bytes(b"fixture")
+            paths = [REMOTE_ROOT + "/file-fixture/" + source.name for source in sources]
+            with patch("kitty_tab_monitor.clipboard_upload.upload_file", side_effect=paths):
+                def check_preview(_rc, _wid, files, destinations, temporary):
+                    self.assertTrue(Path(temporary).is_dir())
+                    rc.paste_text.assert_called_once_with(7, " ".join(paths) + " ")
+                    self.assertEqual(files, sources)
+                    self.assertEqual(destinations, paths)
+                    return True
+
+                preview.side_effect = check_preview
+                result = upload_to_window(rc, 7, "clip2png", sources, preview=True)
+        self.assertTrue(result["previewed"])
+        preview.assert_called_once()
+        rc.send_key.assert_not_called()
+
+    @patch("kitty_tab_monitor.clipboard_upload.show_preview")
+    @patch("kitty_tab_monitor.clipboard_upload.upload_png", return_value=REMOTE_ROOT + "/image-fixture/snapshot.png")
+    @patch("kitty_tab_monitor.clipboard_upload.capture_png", side_effect=lambda output, clip: output.write_bytes(b"PNG test"))
+    def test_snapshot_remains_available_and_preview_failure_preserves_paste(self, _capture, _upload, preview):
+        rc = self.make_rc()
+
+        def check_preview(_rc, _wid, files, destinations, temporary):
+            self.assertEqual(files, [temporary / "snapshot.png"])
+            self.assertEqual(files[0].read_bytes(), b"PNG test")
+            self.assertEqual(destinations, [REMOTE_ROOT + "/image-fixture/snapshot.png"])
+            raise RuntimeError("overlay unavailable")
+
+        preview.side_effect = check_preview
+        result = upload_to_window(rc, 7, "clip2png", preview=True)
+        self.assertTrue(result["pasted"])
+        self.assertFalse(result["previewed"])
+        preview.assert_called_once()
+        files = preview.call_args.args[2]
+        self.assertEqual([file.name for file in files], ["snapshot.png"])
+        self.assertFalse(files[0].exists())
+
+    @patch("kitty_tab_monitor.clipboard_upload.show_preview")
+    @patch("kitty_tab_monitor.clipboard_upload.upload_png", return_value=REMOTE_ROOT + "/image-fixture/snapshot.png")
+    @patch("kitty_tab_monitor.clipboard_upload.capture_png", side_effect=lambda output, clip: output.write_bytes(b"PNG test"))
+    def test_preview_skips_rejected_pastes_and_upload_only(self, _capture, _upload, preview):
+        rc = self.make_rc()
+        rc.paste_text.return_value = False
+        self.assertFalse(upload_to_window(rc, 7, "clip2png", preview=True)["pasted"])
+        upload_to_window(rc, 7, "clip2png", paste=False, preview=True)
+        preview.assert_not_called()
+
     @patch("kitty_tab_monitor.kitty_rc.subprocess.run")
     def test_paste_transport_uses_bracketed_literal_stdin(self, run):
         run.return_value = SimpleNamespace(returncode=0)
@@ -648,6 +710,7 @@ class InstallerTests(unittest.TestCase):
         namespace["handle_result"]([str(path), "/usr/bin/python3"], None, 7, boss)
         command = boss.call_remote_control.call_args.args[1]
         self.assertIn("--type=background", command)
+        self.assertIn("--preview", command)
         self.assertIn("--source-window=id:7", command)
         self.assertIn(str(path.parents[1] / "scripts/copy_clipboard_to_agent.py"), command)
 
@@ -678,16 +741,17 @@ class MonitorCompatibilityTests(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "darwin" and os.environ.get("KTM_CLIPBOARD_MACOS_TEST"),
                      "opt-in native macOS clipboard test")
 class NativeClipboardTests(unittest.TestCase):
-    def test_modern_and_legacy_file_references_without_touching_system_clipboard(self):
+    def test_native_regular_files_upload_without_touching_system_clipboard(self):
         from kitty_tab_monitor.clipboard_upload import _CLIPBOARD_FILES_SCRIPT, _run
         board_name = "org.kitty-tab-monitor.test." + uuid.uuid4().hex
         script = _CLIPBOARD_FILES_SCRIPT.replace(
             "$.NSPasteboard.generalPasteboard",
             "$.NSPasteboard.pasteboardWithName(" + json.dumps(board_name) + ")")
         with tempfile.TemporaryDirectory() as temporary:
-            files = [Path(temporary) / "notes.txt", Path(temporary) / "r\u00e9sum\u00e9 final.pdf"]
-            for file in files:
-                file.write_bytes(b"synthetic clipboard fixture")
+            files = [Path(temporary) / name for name in ("r\u00e9sum\u00e9 final.pdf", "notes.txt", "data")]
+            payloads = [b"%PDF-1.4\nsynthetic fixture\n", b"notes\n", b"\x00\xff"]
+            for file, payload in zip(files, payloads):
+                file.write_bytes(payload)
             setup = """
 ObjC.import('AppKit');
 ObjC.import('Foundation');
@@ -696,9 +760,23 @@ function run(argv) {
     board.clearContents;
     var objects = $.NSMutableArray.alloc.init;
     for (var i = 2; i < argv.length; i++) {
-        objects.addObject(argv[1] === 'modern' ? $.NSURL.fileURLWithPath(argv[i]) : $(argv[i]));
+        var url = $.NSURL.fileURLWithPath(argv[i]);
+        if (argv[1] === 'reference') {
+            var item = $.NSPasteboardItem.alloc.init;
+            var reference = i === 2 ? url.fileReferenceURL : url;
+            var value = reference.absoluteString;
+            if (i === 2 && ObjC.unwrap(value).indexOf('/.file/id=') < 0) {
+                throw new Error('fixture did not produce a file-ID URL');
+            }
+            if (!item.setStringForType(value, 'public.file-url')) {
+                throw new Error('could not write file URL to item');
+            }
+            objects.addObject(item);
+        } else {
+            objects.addObject(argv[1] === 'modern' ? url : $(argv[i]));
+        }
     }
-    if (argv[1] === 'modern') {
+    if (argv[1] !== 'legacy') {
         if (!board.writeObjects(objects)) throw new Error('could not write file URLs');
     } else {
         board.declareTypesOwner($.NSArray.arrayWithObject('NSFilenamesPboardType'), null);
@@ -710,15 +788,31 @@ function run(argv) {
 }
 """
             try:
-                for mode in ("modern", "legacy"):
-                    with self.subTest(mode=mode):
+                cases = [("modern", files), ("reference", files[:1]),
+                         ("reference", files), ("legacy", files)]
+                for mode, selected in cases:
+                    with self.subTest(mode=mode, count=len(selected)):
                         _run(["/usr/bin/osascript", "-l", "JavaScript", "-e", setup,
-                              board_name, mode, *[str(file) for file in files]], timeout=15)
-                        with patch("kitty_tab_monitor.clipboard_upload._CLIPBOARD_FILES_SCRIPT", script):
+                              board_name, mode, *[str(file) for file in selected]], timeout=15)
+                        rc = Mock()
+                        rc.ls.return_value = [{"tabs": [{"windows": [{"id": 7}]}]}]
+                        rc.get_text_with_cursor.return_value = ("\u276f ", (1, 3))
+                        rc.paste_text.return_value = True
+                        with patch("kitty_tab_monitor.clipboard_upload._CLIPBOARD_FILES_SCRIPT", script), \
+                             patch("kitty_tab_monitor.clipboard_upload.REMOTE_ROOT", str(Path(temporary) / "uploads")), \
+                             patch("kitty_tab_monitor.clipboard_upload.capture_png") as capture:
                             copied = clipboard_files()
-                        self.assertEqual(len(copied), len(files))
+                            result = upload_to_window(rc, 7, "clip2png", preview=True)
+                        capture.assert_not_called()
+                        self.assertEqual(len(copied), len(selected))
                         # macOS file URLs can use decomposed Unicode filenames.
-                        self.assertTrue(all(a.samefile(b) for a, b in zip(copied, files)))
+                        self.assertTrue(all(a.samefile(b) for a, b in zip(copied, selected)))
+                        uploaded = [Path(path) for path in result["paths"]]
+                        self.assertEqual([path.name for path in uploaded], [path.name for path in copied])
+                        self.assertEqual([path.read_bytes() for path in uploaded], payloads[:len(selected)])
+                        self.assertTrue(result["pasted"])
+                        self.assertTrue(result["previewed"])
+                        rc.launch_focused_overlay.assert_called_once()
             finally:
                 _run(["/usr/bin/osascript", "-l", "JavaScript", "-e",
                       "ObjC.import('AppKit'); function run(argv) { "

@@ -28,8 +28,6 @@ else
   echo "added: listen_on unix:/tmp/kitty-{kitty_pid}"
 fi
 
-chmod +x "$HERE/run.sh"
-
 cat <<EOF
 
 Done editing kitty.conf.
@@ -45,5 +43,5 @@ Next steps:
   4) Watch first (types nothing):
         $HERE/run.sh --dry-run
      When the decisions look right, go live:
-        $HERE/run.sh
+        $HERE/run.sh --keep-awake --shell-failure-help
 EOF

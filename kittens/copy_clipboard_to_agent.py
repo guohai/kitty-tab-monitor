@@ -25,6 +25,6 @@ def handle_result(args, answer, target_window_id, boss):
         f"--env=KITTY_PID={os.getpid()}",
         f"--env=KITTY_WINDOW_ID={target_window_id}",
         python, str(root / "scripts/copy_clipboard_to_agent.py"),
-        "--window-id", str(target_window_id), "--notify", *args[2:],
+        "--window-id", str(target_window_id), "--notify", "--preview", *args[2:],
     )
     boss.call_remote_control(window, command)

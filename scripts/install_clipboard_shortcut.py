@@ -1,4 +1,4 @@
-"""Install the kitty image-upload binding, preserving the rest of kitty.conf."""
+"""Install the Kitty clipboard file and image shortcut."""
 from __future__ import annotations
 
 import argparse

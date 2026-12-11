@@ -18,6 +18,7 @@ from urllib.parse import unquote, urlsplit
 
 from .detector import looks_like_password, signature
 from .kitty_rc import KittyRC, iter_windows, is_remote_session
+from .lightbox import show_preview
 
 REMOTE_ROOT = "/tmp/ktm_coding_agent"
 _PNG_HEADER = b"\x89PNG\r\n\x1a\n"
@@ -65,7 +66,18 @@ function run() {
     if (items && !items.isNil()) {
         for (var i = 0; i < items.count; i++) {
             var value = items.objectAtIndex(i).stringForType('public.file-url');
-            if (value && !value.isNil()) urls.push(ObjC.unwrap(value));
+            if (!value || value.isNil()) continue;
+            var url = ObjC.unwrap(value);
+            // Finder can put a volume/file ID on the clipboard instead of a path.
+            if (/^file:\/\/(?:localhost)?\/\.file\/id=[0-9.]+\/?$/i.test(url)) {
+                var reference = $.NSURL.URLWithString(value);
+                var resolved = reference && !reference.isNil() ? reference.filePathURL : null;
+                if (!resolved || resolved.isNil() || resolved.isFileReferenceURL) {
+                    throw new Error('A copied file could not be located. Copy it again in Finder.');
+                }
+                url = ObjC.unwrap(resolved.absoluteString);
+            }
+            urls.push(url);
         }
     }
     if (!urls.length) {
@@ -324,6 +336,8 @@ def clipboard_files() -> list:
         path = Path(unquote(parts.path, errors="strict"))
         if not path.is_absolute():
             raise ValueError("clipboard file reference is not an absolute path")
+        if path.parts[1:2] == (".file",):
+            raise ValueError("a copied file could not be located; copy it again in Finder")
         if path not in paths:
             paths.append(path)
     return paths
@@ -342,11 +356,8 @@ def _check_source(source: Path) -> None:
         raise ValueError(f"not a regular file: {source}; zip folders before copying them")
 
 
-def capture_png(output: Path, clip2png: str, source: Path | None = None) -> None:
-    if source is None:
-        _run([clip2png, str(output)], timeout=15)
-    else:
-        shutil.copyfile(str(source), str(output))
+def capture_png(output: Path, clip2png: str) -> None:
+    _run([clip2png, str(output)], timeout=15)
     with output.open("rb") as image:
         if image.read(8) != _PNG_HEADER:
             raise ValueError("clipboard capture did not produce a PNG image")
@@ -425,7 +436,7 @@ def _save_local(source: Path, prefix: str) -> str:
 
 def upload_to_window(rc: KittyRC, window_id: int, clip2png: str,
                      source: Path | list | None = None, paste: bool = True,
-                     ssh: str = "ssh", host: str = "") -> dict:
+                     ssh: str = "ssh", host: str = "", *, preview: bool = False) -> dict:
     window = find_window(rc, window_id)
     destination = Destination(_checked_host(host)) if host else resolve_destination(window)
     connection = _connection_identity(window)
@@ -460,9 +471,10 @@ def upload_to_window(rc: KittyRC, window_id: int, clip2png: str,
                 raise PartialUploadError(error, paths) from error
             raise
 
-    result = {"window_id": window_id, "host": destination.host if destination else "local",
-              "path": paths[0], "paths": paths, "pasted": False}
-    if paste:
+        result = {"window_id": window_id, "host": destination.host if destination else "local",
+                  "path": paths[0], "paths": paths, "pasted": False}
+        if not paste:
+            return result
         try:
             current = find_window(rc, window_id)
             current_destination = Destination(_checked_host(host)) if host else resolve_destination(current)
@@ -478,9 +490,14 @@ def upload_to_window(rc: KittyRC, window_id: int, clip2png: str,
                 raise RuntimeError("kitty rejected the paste")
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
             result["reason"] = str(error)
-        else:
-            result["pasted"] = True
-    return result
+            return result
+        result["pasted"] = True
+        if preview:
+            try:
+                result["previewed"] = show_preview(rc, window_id, files, paths, Path(temporary))
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+                result["previewed"] = False
+        return result
 
 
 def notify(message: str) -> None:
@@ -511,6 +528,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--file", type=Path, action="append",
                         help="upload any existing regular file instead of the clipboard; repeat for multiple files")
     parser.add_argument("--no-paste", action="store_true", help="upload and print the path without typing it")
+    parser.add_argument("--preview", action="store_true", help="preview the uploaded batch after a successful paste")
+    parser.add_argument("--no-preview", dest="preview", action="store_false", help="skip the preview overlay")
     parser.add_argument("--notify", action="store_true", help="show a macOS completion/error notification")
     return parser
 
@@ -523,7 +542,7 @@ def main(argv=None) -> int:
         rc = KittyRC(socket=args.socket, kitty_bin=args.kitty_bin,
                      password=os.environ.get("KITTY_RC_PASSWORD", ""))
         result = upload_to_window(rc, args.window_id, args.clip2png,
-                                  args.file, not args.no_paste, args.ssh, args.host)
+                                  args.file, not args.no_paste, args.ssh, args.host, preview=args.preview)
         paths = ", ".join(result["paths"])
         message = (f"{result['host']}: {paths}" if result["pasted"] or args.no_paste
                    else f"Uploaded, but not pasted: {paths} ({result['reason']})")
@@ -543,7 +562,8 @@ def main(argv=None) -> int:
                 output.write(datetime.now().isoformat(timespec="seconds") + " " + json.dumps(result) + "\n")
         except OSError:
             pass
-        notify(message)
+        if not result.get("previewed"):
+            notify(message)
     return code
 
 
