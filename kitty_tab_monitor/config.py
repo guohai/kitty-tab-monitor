@@ -43,6 +43,7 @@ class Config:
     stable_polls: int = 2                       # identical screens in a row => "paused"
     capture_lines: int = 40                     # last N lines sent to the LLM
     auto_mode_fallback_seconds: float = 120.0    # switch to manual after classifier outage
+    shell_failure_help: bool = False           # opt in to sending failed shell commands to the model
 
     # --- system sleep lease ---
     keep_awake: bool = False                    # opt in to preventing idle system sleep
@@ -129,6 +130,10 @@ class Config:
             )
         if "KTM_DRY_RUN" in env:
             cfg.dry_run = str(env["KTM_DRY_RUN"]).strip().lower() in ("1", "true", "yes", "on")
+        if "KTM_SHELL_FAILURE_HELP" in env:
+            cfg.shell_failure_help = env["KTM_SHELL_FAILURE_HELP"].strip().lower() in (
+                "1", "true", "yes", "on"
+            )
         return cfg
 
     def log_path(self) -> Path:

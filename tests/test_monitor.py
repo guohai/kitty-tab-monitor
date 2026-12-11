@@ -3,6 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
+from kitty_tab_monitor import __build_date__, __version__
 from kitty_tab_monitor.detector import WindowState, signature
 from kitty_tab_monitor.monitor import Monitor
 
@@ -11,13 +12,8 @@ class FakeRC:
     def __init__(self, send_ok=True, send_error=None):
         self.send_ok = send_ok
         self.send_error = send_error
-        self.focused_tabs = []
         self.sent = []
         self.screen_text = "prompt"
-
-    def focus_tab(self, tab_id):
-        self.focused_tabs.append(tab_id)
-        return True
 
     def send_text(self, window_id, payload):
         self.sent.append((window_id, payload))
@@ -404,7 +400,7 @@ class MonitorActionTests(unittest.TestCase):
 
         self.assertEqual(
             messages[0],
-            "starting: version=0.3.2 build_date=2026-09-10 model=test-model "
+            f"starting: version={__version__} build_date={__build_date__} model=test-model "
             "dry_run=False auto_mode=False poll=1.0s socket=(auto-discover) "
             "auto_fallback=120s "
             "keep_awake=disabled lease=600s",
@@ -1765,7 +1761,6 @@ class MonitorActionTests(unittest.TestCase):
         decide_mock.assert_called_once_with(
             monitor.cfg, "agent", "prompt", "/repo", "/repo/src", "local"
         )
-        self.assertEqual(monitor.rc.focused_tabs, [])
         self.assertEqual(monitor.rc.sent, [(11, "1\r")])
         self.assertEqual(state.last_handled_sig, screen_sig)
         self.assertGreater(state.last_action_ts, 0)

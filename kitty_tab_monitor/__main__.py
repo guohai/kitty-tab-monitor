@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
 import time
 from pathlib import Path
 
 from .config import Config
 from .locking import FileLock, monitor_lock_path
 from .monitor import Monitor
+from .shell_help import FailureHelp
 
 
 def _positive_seconds(value: str) -> float:
@@ -37,6 +39,10 @@ def build_parser(default_config: str) -> argparse.ArgumentParser:
     parser.add_argument(
         "--once", action="store_true",
         help="run a single pass and exit (useful for testing)",
+    )
+    parser.add_argument(
+        "--shell-failure-help", action="store_true",
+        help="show model suggestions for regular shell failures in a kitty overlay",
     )
     parser.add_argument(
         "--auto-mode-fallback-seconds",
@@ -100,6 +106,8 @@ def main() -> None:
     cfg = Config.load(args.config)
     if args.dry_run:
         cfg.dry_run = True
+    if args.shell_failure_help:
+        cfg.shell_failure_help = True
     if args.auto_mode_fallback_seconds is not None:
         cfg.auto_mode_fallback_seconds = args.auto_mode_fallback_seconds
     if args.auto_mode is not None:
@@ -116,6 +124,7 @@ def main() -> None:
 
     mon = Monitor(cfg, log)
     lock = None
+    stop_shell_help = threading.Event()
     try:
         if not cfg.dry_run:
             socket = mon.rc.socket or mon.rc._discover_socket()
@@ -128,10 +137,14 @@ def main() -> None:
         if args.once:
             mon.tick()
         else:
+            if cfg.shell_failure_help and not cfg.dry_run:
+                shell_help = FailureHelp(cfg, mon.rc, log, mon._title_ok, mon.self_window_id)
+                threading.Thread(target=shell_help.run, args=(stop_shell_help,), daemon=True).start()
             mon.run()
     except KeyboardInterrupt:
         log("stopped")
     finally:
+        stop_shell_help.set()
         mon.awake.close()
         if lock is not None:
             lock.release()
