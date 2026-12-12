@@ -529,6 +529,15 @@ class StabilityTests(unittest.TestCase):
             with self.subTest(screen=screen):
                 self.assertTrue(looks_like_transient_agent_model_failure(screen))
 
+    def test_exceeded_retry_limit_with_429_too_many_requests_is_retryable(self):
+        self.assertTrue(looks_like_transient_agent_model_failure(
+            "exceeded retry limit, last status: 429 Too Many Requests, "
+            "request id: x9wnywig9ti\n\n❯"
+        ))
+        self.assertFalse(looks_like_transient_agent_model_failure(
+            "HTTP 429 invalid request\n\n❯"
+        ))
+
     def test_capacity_message_in_user_input_or_older_turn_is_not_retried(self):
         screens = (
             "› Explain the message Selected model is at capacity",

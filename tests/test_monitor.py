@@ -200,6 +200,104 @@ class MonitorActionTests(unittest.TestCase):
                 monitor.rc.send_key.assert_not_called()
 
     @patch("kitty_tab_monitor.monitor.time.sleep")
+    def test_retry_submits_when_footer_hints_change_with_the_draft(self, _sleep):
+        codex = self.codex_429_screen()
+        claude = (
+            "● API Error: 500 Dedicated Claude account is unavailable (not_schedulable). "
+            "This is a server-side issue, usually temporary.\n"
+            "────────────\n"
+            "❯  \n"
+            "────────────\n"
+            "  ⏵⏵ auto mode on (shift+tab to cycle) · ↓ to manage"
+            "          new task? /clear to save 966.5k tokens\n"
+            '[work] 0:codex- 1:claude* 2:zsh  "✳ Release" 19:17 14-Oct-26'
+        )
+        codex_typed = codex.replace("› Ask Codex to do anything", "› retry")
+        cases = (
+            (codex, codex_typed.replace(self.CODEX_EMPTY_HINTS, ""), (8, 8)),
+            (codex, codex_typed.replace(
+                self.CODEX_EMPTY_HINTS,
+                "                    Goal achieved (17m) · ⚠ 2 warnings · f2 to view",
+            ), (8, 8)),
+            (claude, claude.replace("❯  ", "❯ retry").replace(
+                "(shift+tab to cycle) · ↓ to manage", "· 1 shell · ↓ to manage",
+            ), (3, 8)),
+        )
+        for before, after, cursor in cases:
+            with self.subTest(after=after):
+                monitor = self.make_monitor()
+                monitor.rc = Mock()
+                monitor.rc.send_text.return_value = True
+                monitor.rc.send_key.return_value = True
+                monitor.rc.get_text.return_value = after
+                monitor.rc.get_text_with_cursor.return_value = (after, cursor)
+
+                self.assertTrue(monitor._submit_retry(11, before))
+                monitor.rc.send_key.assert_called_once_with(11, "enter")
+
+    @patch("kitty_tab_monitor.monitor.time.sleep")
+    def test_retry_still_withholds_enter_when_footer_identity_changes(self, _sleep):
+        before = self.codex_429_screen()
+        typed = before.replace("› Ask Codex to do anything", "› retry")
+        cases = (
+            (typed.replace("~/Dev/app", "~/Dev/other"), "retry footer changed before Enter"),
+            (typed.replace("GPT-6.2-Sol xhigh", "GPT-6.2-Sol low"), "retry footer changed before Enter"),
+            (typed.replace(self.CODEX_EMPTY_HINTS, "  manual mode on"), "retry footer changed before Enter"),
+            (typed.replace(self.CODEX_EMPTY_HINTS, "  Press enter to confirm or esc to cancel"),
+             "retry context changed before Enter"),
+            (typed.replace("request id: abc123", "request id: def456"), "retry transcript changed before Enter"),
+        )
+        for final, reason in cases:
+            with self.subTest(final=final):
+                messages = []
+                monitor = self.make_monitor(logger=messages.append)
+                monitor.rc = Mock()
+                monitor.rc.send_text.return_value = True
+                monitor.rc.get_text_with_cursor.return_value = (typed, (8, 8))
+                monitor.rc.get_text.return_value = final
+
+                self.assertFalse(monitor._submit_retry(11, before))
+                monitor.rc.send_key.assert_not_called()
+                details = json.loads(messages[-1].split(" :: ", 1)[1])
+                self.assertEqual(details["reason"], reason)
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    @patch("kitty_tab_monitor.monitor.time.sleep")
+    @patch("kitty_tab_monitor.monitor.time.monotonic")
+    def test_scheduled_429_retry_submits_when_codex_shows_goal_status(
+            self, monotonic, _sleep, decide_mock):
+        monitor = self.make_monitor()
+        monitor.awake = Mock()
+        monitor.rc = Mock()
+        before = self.codex_429_screen()
+        after = before.replace("› Ask Codex to do anything", "› retry").replace(
+            self.CODEX_EMPTY_HINTS,
+            "                    Goal achieved (17m) · ⚠ 2 warnings · f2 to view",
+        )
+        monitor.rc.ls.return_value = self.window_listing()
+        monitor.rc.get_text.return_value = before
+        monitor.rc.get_text_with_cursor.return_value = (before, (8, 3))
+        monitor.rc.send_key.return_value = True
+
+        def type_retry(_wid, value):
+            self.assertEqual(value, "retry")
+            monitor.rc.get_text.return_value = after
+            monitor.rc.get_text_with_cursor.return_value = (after, (8, 8))
+            return True
+
+        monitor.rc.send_text.side_effect = type_retry
+        monotonic.return_value = 100.0
+        monitor.tick()
+        monitor.tick()
+        monotonic.return_value = 400.0
+        monitor.tick()
+
+        monitor.rc.send_text.assert_called_once_with(11, "retry")
+        monitor.rc.send_key.assert_called_once_with(11, "enter")
+        self.assertTrue(monitor.transient_model_retries[11]["awaiting_result"])
+        decide_mock.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.time.sleep")
     def test_retry_with_failed_text_send_never_presses_enter(self, sleep):
         monitor = self.make_monitor()
         monitor.rc = Mock()
@@ -717,6 +815,28 @@ class MonitorActionTests(unittest.TestCase):
             "  GPT-6.1-Sol xhigh · /workspace/app",
             "  ? for shortcuts · 2 warnings · f2 to view",
             '[app]0:codex- 1:zsh  2:codex* 3:zsh  "Astation" 19:17 14-Oct-26',
+        ])
+
+    CODEX_EMPTY_HINTS = (
+        "  ← for agents · ? for shortcuts"
+        "                                        ⚠ 2 warnings · f2 to view"
+    )
+
+    @classmethod
+    def codex_429_screen(cls):
+        return "\n".join([
+            "    ▸ Ran git rm old_server.py && git status --short",
+            " ",
+            "■ exceeded retry limit, last status: 429 Too Many Requests, request id: abc123",
+            " ",
+            "  1 background terminal running · /ps to view · /stop to close",
+            " ",
+            "─" * 40,
+            "› Ask Codex to do anything",
+            "─" * 40,
+            "  GPT-6.2-Sol xhigh · ~/Dev/app · clean up stale files",
+            cls.CODEX_EMPTY_HINTS,
+            '[app] 0:codex* 1:zsh-                    "clean up stale" 06:17 12-Dec-26',
         ])
 
     @patch("kitty_tab_monitor.monitor.decide")

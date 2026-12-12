@@ -105,6 +105,11 @@ _TRANSIENT_AGENT_MODEL_FAILURES = (
         r"(?:the\s+)?selected\s+model\s+is\s+(?:currently\s+)?at\s+capacity\b"
     ),
     re.compile(
+        r"(?is)(?:^|\n)\s*(?:[●■⚠]\s*)?"
+        r"exceeded\s+retry\s+limit\b.{0,180}?"
+        r"(?:last\s+)?status\s*:\s*429\s+too\s+many\s+requests\b"
+    ),
+    re.compile(
         r"(?is)(?:^|\n)\s*(?:[●■]\s*)?"
         r"(?:api\s+error|error|unexpected\s+status)\s*:?\s*"
         r"(?:429|5\d\d)\b.{0,1000}?"

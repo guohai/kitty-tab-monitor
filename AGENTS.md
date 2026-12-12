@@ -95,6 +95,9 @@ Never answer password, passphrase, PIN, OTP, token, or other secret-entry prompt
   5 minutes, then 10 minutes, then 30 minutes. Keep one bounded keep-awake hold while this
   sequence is active. After the third retry returns the same class of failure, stop retrying
   and release that hold. Do not retry permanent model-ID, authentication, or permission errors.
+- After typing `retry`, press Enter only if the draft, transcript, tmux target, model/workspace
+  line, and mode still match. Ignore footer hints that agents show, hide, or tick as the
+  composer gains text (shortcut/agent hints, warnings, goal status, task counts).
 
 ## Keep Awake
 

@@ -60,8 +60,20 @@ _RETRY_ENTER_DELAY_SECONDS = 0.25
 _RETRY_DRAFT_READS = 4
 _RETRY_SEPARATOR = re.compile(r"[─━═┄┅-]{3,}")
 _RETRY_MODE_HINT = re.compile(
-    r"^((?:auto mode|manual mode|plan mode|accept edits) on)"
+    r"^(?:[⏵⏸]+\s*)?((?:auto mode|manual mode|plan mode|accept edits) on)"
     r"(?: \(shift\+tab to cycle\))?(?:\s*[·-]\s*(?:←\s*)?for agents)?\s*$", re.I,
+)
+# Agents show, hide, or tick these footer hints as the composer gains text.
+# They never identify the session, so they must not block a typed retry.
+_RETRY_FOOTER_SEGMENT = re.compile(r"\s+[·-]\s+|\s{2,}")
+_RETRY_FOOTER_HINT = re.compile(
+    r"(?i)(?:←\s*)?for agents|\?\s+for shortcuts|↓\s+to manage|f2 to view|/effort|"
+    r"(?:\u26a0\ufe0f?\s*)?\d+\s+warnings?|"
+    r"\d+\s+(?:background\s+)?(?:tasks?|shells?)|"
+    r"\d+%\s+context\s+(?:left|used)|"
+    r"[◐◑◒◓]\s*[a-z]+|"
+    r"goal\s+[a-z]+(?:\s+[a-z]+)?(?:\s+\([\dhms ]+\))?|"
+    r"new task\?\s+/clear to save\s+[\d.]+[kmb]?\s+tokens"
 )
 _RETRY_UI_LINE = re.compile(
     r"(?i)^\s*(?:"
@@ -74,7 +86,7 @@ _RETRY_UI_LINE = re.compile(
 _RETRY_INPUT_FOOTER = re.compile(
     r"(?i)^\s*(?:"
     rf"{_RETRY_SEPARATOR.pattern}|"
-    r"(?:auto mode|manual mode|plan mode|accept edits) on\b.*|"
+    r"(?:[⏵⏸]+\s*)?(?:auto mode|manual mode|plan mode|accept edits) on\b.*|"
     r"← for agents\b.*|"
     r"[\w.-]+\s+(?:minimal|low|medium|high|xhigh|max|ultra)\s+·\s+(?:[/~]|[A-Z]:\\).*"
     r")\s*$"
@@ -483,9 +495,21 @@ class Monitor:
         for line in text[prompt.end():].splitlines():
             if (line.strip() and not _RETRY_INPUT_FOOTER.fullmatch(line)
                     and not _RETRY_UI_LINE.fullmatch(line)
-                    and not _TMUX_STATUS_LINE.match(line.lstrip())):
+                    and not _TMUX_STATUS_LINE.match(line.lstrip())
+                    and Monitor._retry_footer_row(line)):
                 return None
         return prompt
+
+    @staticmethod
+    def _retry_footer_row(line: str) -> str:
+        """Return the session-identifying part of a footer row, without volatile hints."""
+        if _TMUX_STATUS_LINE.match(line.lstrip()):
+            return re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", "<clock>", line.strip())
+        return " · ".join(
+            _RETRY_MODE_HINT.sub(r"\1", part)
+            for part in _RETRY_FOOTER_SEGMENT.split(line.strip())
+            if part and not _RETRY_FOOTER_HINT.fullmatch(part)
+        )
 
     @staticmethod
     def _latest_input_is_empty(text: str) -> bool:
@@ -935,34 +959,38 @@ class Monitor:
             if line.strip() and not _RETRY_UI_LINE.fullmatch(line)
             and not _RETRY_SEPARATOR.fullmatch(line.strip())
         )
-        footer = []
-        for line in text[prompt.end():].splitlines():
-            if not line.strip() or _RETRY_UI_LINE.fullmatch(line) or _RETRY_SEPARATOR.fullmatch(line.strip()):
-                continue
-            if _TMUX_STATUS_LINE.match(line.lstrip()):
-                line = re.sub(
-                    r"\b\d{1,2}:\d{2}(?::\d{2})?\b", "<clock>", line,
-                )
-            footer.append(_RETRY_MODE_HINT.sub(r"\1", line.strip()))
+        footer = [
+            row for line in text[prompt.end():].splitlines()
+            if not _RETRY_UI_LINE.fullmatch(line) and not _RETRY_SEPARATOR.fullmatch(line.strip())
+            and (row := self._retry_footer_row(line))
+        ]
         return _stable_tail(transcript, self.cfg.capture_lines).splitlines(), prompt[0].lstrip()[0], footer
 
-    def _retry_context_matches(self, expected: tuple, text: str) -> bool:
+    def _retry_context_change(self, expected: tuple, text: str) -> str:
+        """Name the part of the retry surface that changed, or return "" if it still matches."""
         current = self._retry_context(text)
         if current == expected:
-            return True
-        if current is None or current[1:] != expected[1:]:
-            return False
+            return ""
+        if current is None or current[1] != expected[1]:
+            return "input"
+        if current[2] != expected[2]:
+            return "footer"
         # A composer redraw can move a couple of transcript rows over the top edge.
         shorter, longer = sorted((expected[0], current[0]), key=len)
         if not shorter or not 0 < len(longer) - len(shorter) <= 2 or longer[-len(shorter):] != shorter:
-            return False
+            return "transcript"
         transcript = "\n".join(shorter)
-        return (looks_like_transient_agent_model_failure(transcript, self.cfg.capture_lines)
-                or looks_like_classifier_retry_offer(transcript, self.cfg.capture_lines))
+        if (looks_like_transient_agent_model_failure(transcript, self.cfg.capture_lines)
+                or looks_like_classifier_retry_offer(transcript, self.cfg.capture_lines)):
+            return ""
+        return "transcript"
+
+    def _retry_context_matches(self, expected: tuple, text: str) -> bool:
+        return not self._retry_context_change(expected, text)
 
     def _submit_retry(self, wid: int, text: str) -> bool:
-        def stopped(reason):
-            details = self._log_details("retry", "retry (not submitted)", reason)
+        def stopped(reason, context="retry"):
+            details = self._log_details(context, "retry (not submitted)", reason)
             self.log(f"[win {wid}] retry not submitted :: {details}")
             return False
 
@@ -1003,9 +1031,16 @@ class Monitor:
         final_prompt = self._retry_prompt(final)
         if (final_prompt is None or final_prompt.group("value").rstrip() != "retry"
                 or looks_like_pager(final)
-                or looks_like_password(final, self.cfg.capture_lines, self.extra_password_patterns)
-                or not self._retry_context_matches(expected_context, final)):
+                or looks_like_password(final, self.cfg.capture_lines, self.extra_password_patterns)):
             return stopped("retry context changed before Enter")
+        change = self._retry_context_change(expected_context, final)
+        if change == "footer":
+            return stopped(
+                "retry footer changed before Enter",
+                f"retry; footer {expected_context[2]} -> {self._retry_context(final)[2]}",
+            )
+        if change:
+            return stopped(f"retry {change} changed before Enter")
         if not self.rc.send_key(wid, "enter"):
             return stopped("retry Enter transport failed")
         return True
