@@ -28,15 +28,19 @@ Use `--clip2png /path/to/clip2png` if the installer can't find it, or `--hotkey`
 
 - **Ctrl+Option+Cmd+E** explains the last completed shell command and its output.
 - **Ctrl+Option+Cmd+B** shows or hides the tab bar in the current Kitty window.
+- **Ctrl+Option+Cmd+S** saves the current Kitty OS window's tabs to `~/.config/kitty/sessions/kitty-tab-monitor.kitty-session`.
+- **Ctrl+Option+Cmd+L** restores that saved Kitty session.
 
-Add these two bindings to `~/.config/kitty/kitty.conf` using the absolute path to your checkout:
+Add these bindings to `~/.config/kitty/kitty.conf`, using the absolute path to your checkout:
 
 ```conf
 map ctrl+alt+cmd+e kitten /absolute/path/to/kitty-tab-monitor/kittens/explain_shell_command.py
 map ctrl+alt+cmd+b kitten /absolute/path/to/kitty-tab-monitor/kittens/toggle_tab_bar.py
+map ctrl+alt+cmd+s save_as_session --save-only --use-foreground-process ~/.config/kitty/sessions/kitty-tab-monitor.kitty-session
+map ctrl+alt+cmd+l goto_session ~/.config/kitty/sessions/kitty-tab-monitor.kitty-session
 ```
 
-Press **Ctrl+Cmd+,** in Kitty to reload the bindings.
+The save mapping uses Kitty's native `save_as_session` action with a fixed path. It records the current tabs, layouts, working directories, and foreground processes when Kitty shell integration can report them. Kitty's SSH kitten connections can be restored. Existing remote SSH, mosh, or tmux processes must still be available when the session is restored. Press **Ctrl+Cmd+,** in Kitty to reload the bindings.
 
 ## Clipboard files and images
 
