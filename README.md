@@ -26,7 +26,7 @@ python3 scripts/install_clipboard_shortcut.py
 
 Use `--clip2png /path/to/clip2png` if the installer can't find it, or `--hotkey` to choose a different binding.
 
-- **Ctrl+Option+Cmd+E** explains the latest completed shell command, including successful ones.
+- **Ctrl+Option+Cmd+E** explains the last completed shell command and its output.
 - **Ctrl+Option+Cmd+B** shows or hides the tab bar in the current Kitty window.
 
 Add these two bindings to `~/.config/kitty/kitty.conf` using the absolute path to your checkout:
@@ -56,9 +56,11 @@ Replace `7` with the target window ID. Put any custom port or identity in the SS
 
 ## Shell command help
 
-With `--shell-failure-help`, the monitor waits one second after detecting a command failure in a regular shell. It sends the visible command, recognized exit status, and a short output excerpt to the model. Common failures have local hints when the model is unavailable. Suggestions appear in a copyable overlay when the original prompt is focused and idle. Press **Enter** to close it.
+**Manual help** reads the last completed command and its full available output from Kitty shell integration or the terminal transcript. It gives a short fix for straightforward errors and a fuller explanation for substantial output. If the model rejects a request for length, the shortcut retries with an excerpt and labels the result.
 
-Shell help requires a recognizable prompt and visible output or status. It skips coding-agent screens, hidden tmux windows, and ambiguous splits. SSH and mosh hosts need no extra tools or hooks.
+**Automatic help** runs with `--shell-failure-help`. It waits one second after detecting a failure, then sends the visible command and a short output excerpt to the model. If the model is unavailable, common errors get a local hint. Automatic hints appear when the original shell is focused and idle.
+
+The overlay wraps text in a centered column and keeps **Enter: close** near the bottom. Shell help works with recognizable prompts in Kitty, SSH, mosh, and visible tmux panes. It skips coding-agent screens and ambiguous splits. Remote output and exit codes are limited to what Kitty can see.
 
 ## Approval controls
 

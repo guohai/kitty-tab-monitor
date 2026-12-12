@@ -1,4 +1,4 @@
-"""Recognize a completed shell command in a bounded kitty viewport."""
+"""Recognize the latest completed shell command and its output."""
 from __future__ import annotations
 
 import hashlib
@@ -9,11 +9,15 @@ from pathlib import PurePath
 
 from .detector import _TMUX_STATUS_LINE, looks_like_pager, looks_like_password
 
-_HEADER = re.compile(r"^#\s+[\w.-]+@[\w.-]+\s+in\s+.+\[\d{1,2}:\d{2}(?::\d{2})?\].*$")
+_AUTOMATIC_HISTORY_LINES = 160
+_ENV_LABEL = r"\([\w.-]+\)"
+_HEADER = re.compile(rf"^(?:{_ENV_LABEL}[ \t]+)?#\s+[\w.-]+@[\w.-]+\s+in\s+.+"
+                     r"\[\d{1,2}:\d{2}(?::\d{2})?\].*$")
 _PROMPT = re.compile(
-    r"^(?P<owner>(?:\([^\r\n]+\) )?[\w.-]+@[\w.-]+(?::[^\r\n]*?)?)?"
+    r"^(?:\([^()\r\n]+\)[ \t]+)?(?P<owner>[\w.-]+@[\w.-]+(?::[^\r\n]*?)?)?"
     r"[$%](?:[ \t]+(?P<command>.*))?$"
 )
+_TRAILING_ENV_LABEL = re.compile(rf"[ \t]{{2,}}{_ENV_LABEL}[ \t]*$")
 _STATUS = re.compile(r"(?:^|\s)C:(\d+)\b")
 _SHELLS = {"bash", "dash", "fish", "ksh", "sh", "tcsh", "zsh"}
 _TRANSPORTS = {"autossh", "mosh", "mosh-client", "screen", "ssh", "tmux"}
@@ -85,7 +89,23 @@ def _launches_agent(command: str) -> bool:
     return False
 
 
-def shell_round(window: dict, screen: str) -> ShellRound | None:
+def _checked_round(command: str, output: str, code: int | None, identity: tuple,
+                   draft: bool, full_output: bool) -> ShellRound | None:
+    if (not command or _launches_agent(command) or _ENV_DUMP.fullmatch(command)
+            or _SENSITIVE.search(command + "\n" + output)):
+        return None
+    tail = "\n".join(output.rsplit("\n", 30)[-30:])[-4000:]
+    # A cached automatic explanation can be reused only if its input was identical.
+    if full_output and output != tail:
+        identity += ("full output",)
+    else:
+        output = tail
+    digest = hashlib.sha256(repr(identity).encode()).hexdigest()
+    return ShellRound(command, output, code, digest, draft)
+
+
+def shell_round(window: dict, screen: str, *, full_output: bool = False,
+                history: str | None = None, reported_output: str | None = None) -> ShellRound | None:
     """Use the prompt as the boundary and keep AI programs and unknown owners out."""
     if looks_like_pager(screen) or looks_like_password(screen) or _MOSH_STATUS.search(screen):
         return None
@@ -107,7 +127,19 @@ def shell_round(window: dict, screen: str) -> ShellRound | None:
     if not owners:
         return None
 
-    lines = screen.rstrip().splitlines()[-160:]
+    owners = sorted(owners, key=repr)
+    if reported_output is not None:
+        if wrapped_shell or not window.get("at_prompt") or window.get("in_alternate_screen"):
+            return None
+        command = window["last_reported_cmdline"].strip()
+        code = window.get("last_cmd_exit_status")
+        code = code if type(code) is int else None
+        output = reported_output.rstrip("\n")
+        return _checked_round(command, output, code, (owners, command, code, output), False, True)
+
+    lines = (screen if history is None else history).rstrip().splitlines()
+    if not full_output:
+        lines = lines[-_AUTOMATIC_HISTORY_LINES:]
     tmux = ""
     if lines and _TMUX_STATUS_LINE.match(lines[-1].lstrip()):
         # tmux's quoted pane title and clock can change without a pane switch.
@@ -116,11 +148,26 @@ def shell_round(window: dict, screen: str) -> ShellRound | None:
         lines.pop()
     if len(lines) < 2:
         return None
-    ready = _PROMPT.fullmatch(lines[-1])
+    ready_index = len(lines) - 1
+    ready = _PROMPT.fullmatch(_TRAILING_ENV_LABEL.sub("", lines[ready_index]))
+    reported_command = ""
+    if ready is None and re.fullmatch(_ENV_LABEL, lines[ready_index].strip()):
+        # An environment label alone does not establish that a remote shell is idle.
+        preceding_index = ready_index - 1
+        while preceding_index > 0 and not lines[preceding_index].strip():
+            preceding_index -= 1
+        preceding = _PROMPT.fullmatch(lines[preceding_index])
+        if preceding and not preceding["command"]:
+            ready_index = preceding_index
+            ready = preceding
+        elif not wrapped_shell and window.get("at_prompt"):
+            reported_command = window.get("last_reported_cmdline", "").strip()
+            if reported_command:
+                ready = _PROMPT.fullmatch("$")
     if ready is None:
         return None
-    end = len(lines) - 1
-    while end and not lines[end - 1].strip():
+    end = ready_index
+    while end and (not lines[end - 1].strip() or re.fullmatch(_ENV_LABEL, lines[end - 1].strip())):
         end -= 1
     header = lines[end - 1] if end and _HEADER.fullmatch(lines[end - 1]) else ""
     if header:
@@ -135,20 +182,20 @@ def shell_round(window: dict, screen: str) -> ShellRound | None:
             break
     else:
         return None
-    # Avoid app launches, echoed shell prompts in AI output, and credentials.
-    if not command or len(command) > 1200 or _launches_agent(command):
+    if ((not full_output and len(command) > 1200) or (reported_command and command != reported_command)):
         return None
     context = "\n".join(lines[start + 1:end]).strip()
-    if _ENV_DUMP.fullmatch(command) or _SENSITIVE.search(command + "\n" + context):
-        return None
-    output = "\n".join(context.splitlines()[-30:])[-4000:]
     status = _STATUS.search(header)
     code = int(status.group(1)) if status else None
-    previous_header = next((row for row in reversed(lines[:start]) if row.strip()), "")
+    previous_header = next((row for row in reversed(lines[:start])
+                            if row.strip() and not re.fullmatch(_ENV_LABEL, row.strip())), "")
     if not _HEADER.fullmatch(previous_header):
         previous_header = ""
-    if (tmux or wrapped_shell) and not ((header and previous_header) or (ready["owner"] and match["owner"])):
+    # The first row of a tmux viewport can retain the command after its header scrolls away.
+    command_at_top = full_output and tmux and start == 0 and not ready["command"]
+    if (tmux or wrapped_shell) and not (
+        (header and (previous_header or command_at_top)) or (ready["owner"] and match["owner"])
+    ):
         return None
-    digest = hashlib.sha256(repr((sorted(owners, key=repr), tmux, previous_header,
-                                  line, context, header)).encode()).hexdigest()
-    return ShellRound(command, output, code, digest, bool((ready["command"] or "").strip()))
+    identity = (owners, tmux, previous_header, line, context, header)
+    return _checked_round(command, context, code, identity, bool((ready["command"] or "").strip()), full_output)
