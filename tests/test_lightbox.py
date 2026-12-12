@@ -1,4 +1,6 @@
 import io
+import json
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -7,10 +9,54 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from kitty_tab_monitor import lightbox
 from kitty_tab_monitor.lightbox import (
     _audio_details, _draw, _file_description, _filename_label, _format_size, _text_excerpt,
-    _thumbnail, _zip_excerpt,
+    _thumbnail, _zip_excerpt, show_preview,
 )
+
+
+class PreviewOwnershipTests(unittest.TestCase):
+    def test_preview_opens_without_waiting_and_owns_its_copy(self):
+        # kitty never answers `launch --wait-for-child-to-exit`, which left uploaders blocked.
+        rc = Mock(kitty="kitty")
+        rc.launch_focused_overlay.return_value = True
+        with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() as kept:
+            snapshot = Path(temporary) / "snapshot.png"
+            snapshot.write_bytes(b"PNG test")
+            original = Path(kept) / "report.pdf"
+            original.write_bytes(b"pdf")
+            self.assertTrue(show_preview(rc, 7, [snapshot, original], ["/remote/a.png", "/remote/b.pdf"],
+                                         Path(temporary)))
+        args, kwargs = rc.launch_focused_overlay.call_args
+        self.assertEqual(kwargs, {"title": "tab-monitor lightbox"})
+        manifest = Path(args[1][-1])
+        self.addCleanup(shutil.rmtree, str(manifest.parent), True)
+        entries = json.loads(manifest.read_text())
+        copy = Path(entries[0]["source"])
+        self.assertEqual((copy.name, copy.read_bytes()), ("snapshot.png", b"PNG test"))
+        self.assertIn(manifest.parent, copy.parents)
+        self.assertEqual(entries[1]["source"], str(original.absolute()))
+
+        with patch.object(lightbox, "_browse") as browse:
+            lightbox.main("kitty", str(manifest))
+        browse.assert_called_once()
+        self.assertFalse(manifest.parent.exists())
+
+    def test_failed_launch_removes_the_copy_and_other_manifests_are_kept(self):
+        rc = Mock(kitty="kitty")
+        rc.launch_focused_overlay.return_value = False
+        with tempfile.TemporaryDirectory() as temporary:
+            snapshot = Path(temporary) / "snapshot.png"
+            snapshot.write_bytes(b"PNG test")
+            before = set(Path(tempfile.gettempdir()).glob("ktm-preview-*"))
+            self.assertFalse(show_preview(rc, 7, [snapshot], ["/remote/a.png"], Path(temporary)))
+            self.assertEqual(set(Path(tempfile.gettempdir()).glob("ktm-preview-*")), before)
+            manifest = Path(temporary) / "preview.json"
+            manifest.write_text("[]")
+            with patch.object(lightbox, "_browse"):
+                lightbox.main("kitty", str(manifest))
+            self.assertTrue(manifest.exists())
 
 
 class LightboxTests(unittest.TestCase):

@@ -20,6 +20,7 @@ class FocusedOverlayTests(unittest.TestCase):
         self.assertEqual(args[args.index("--match") + 1], "window_id:7 and state:focused")
         self.assertEqual(args[args.index("--source-window") + 1], "id:7 and state:focused")
         self.assertIn("--title=preview", args)
+        self.assertNotIn("--wait-for-child-to-exit", args)
         window["is_focused"] = False
         rc._run.reset_mock()
         self.assertFalse(rc.launch_focused_overlay(7, ["python3", "/lightbox"], title="preview"))

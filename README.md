@@ -46,6 +46,8 @@ The save mapping uses Kitty's native `save_as_session` action with a fixed path.
 
 Copy one or more regular files in Finder or copy an image. Place the cursor in the agent's draft and press **Ctrl+Option+Cmd+V**. The helper saves each file under `/tmp/ktm_coding_agent/<unique-directory>/` on the target machine and pastes its path at the cursor. Files keep their names and bytes. Images copied as pixels become `snapshot.png`. Zip folders before copying them.
 
+Claude Code on the same Mac attaches the clipboard image on every paste, so a pasted path would add the picture twice. For an image copied as pixels, the helper presses Claude's own **Ctrl+V** instead and checks that exactly one new `[Image #N]` appears. If none appears, it pastes the path as usual. Remote agents, Codex, and copied files always get the path.
+
 The local lightbox previews the batch after the paste. It shows image thumbnails, first PDF pages, text excerpts, ZIP listings, and file details. With `ffmpeg` or `ffprobe` installed locally, it can also show MP4/MOV frames and audio metadata. Use **Up/Down** to page through a large batch and **Enter** to close the lightbox. Press **Enter** again when you're ready to submit the draft.
 
 Clipboard uploads run independently of the monitor and model key. Remote destinations use non-interactive SSH. On Linux, run `python3 scripts/copy_clipboard_to_agent.py --window-id 7 --file /path/to/file` from a separate local shell. Use `kitty @ ls` to find the agent's window ID and repeat `--file` for a batch.

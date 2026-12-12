@@ -34,22 +34,41 @@ _NORMAL = "\x1b[22m"
 _GRAPHICS_START = re.compile(rb"(\r?\x1b\[)(\d+)(;\d+H\x1b_G)([^;\x1b]+);")
 
 
+_PREVIEW_PREFIX = "ktm-preview-"
+
+
 def show_preview(rc, window_id: int, files: list, paths: list, temporary: Path) -> bool:
-    entries = []
-    for source, path in zip(files, paths):
-        kind = mimetypes.guess_type(source.name)[0] or "file"
-        try:
-            size = source.stat().st_size
-        except OSError:
-            size = None
-        entries.append({"source": str(source.absolute()), "path": path, "type": kind, "size": size})
-    manifest = temporary / "preview.json"
-    manifest.write_text(json.dumps(entries), encoding="utf-8")
-    # The uploader owns the temporary directory until the overlay closes.
-    return rc.launch_focused_overlay(
-        window_id, [sys.executable, str(Path(__file__).resolve()), rc.kitty, str(manifest)],
-        title="tab-monitor lightbox", wait=True,
-    )
+    """Open the lightbox over the window without waiting for it to close.
+
+    The uploader deletes `temporary` when it returns, so the lightbox gets its own copy of
+    files from there and removes that copy when it exits.
+    """
+    directory = Path(tempfile.mkdtemp(prefix=_PREVIEW_PREFIX))
+    launched = False
+    try:
+        entries = []
+        for index, (source, path) in enumerate(zip(files, paths)):
+            if Path(temporary) in source.absolute().parents:
+                copy = directory / str(index) / source.name
+                copy.parent.mkdir()
+                shutil.copy2(str(source), str(copy))
+                source = copy
+            kind = mimetypes.guess_type(source.name)[0] or "file"
+            try:
+                size = source.stat().st_size
+            except OSError:
+                size = None
+            entries.append({"source": str(source.absolute()), "path": path, "type": kind, "size": size})
+        manifest = directory / "preview.json"
+        manifest.write_text(json.dumps(entries), encoding="utf-8")
+        launched = rc.launch_focused_overlay(
+            window_id, [sys.executable, str(Path(__file__).resolve()), rc.kitty, str(manifest)],
+            title="tab-monitor lightbox",
+        )
+        return launched
+    finally:
+        if not launched:
+            shutil.rmtree(str(directory), ignore_errors=True)
 
 
 def _screen_size(fd: int) -> tuple:
@@ -384,6 +403,15 @@ def _draw(kitty: str, entries: list, size: tuple, offset: int, rendered_source) 
 
 
 def main(kitty: str, manifest: str) -> None:
+    try:
+        _browse(kitty, manifest)
+    finally:
+        directory = Path(manifest).parent
+        if directory.name.startswith(_PREVIEW_PREFIX):
+            shutil.rmtree(str(directory), ignore_errors=True)
+
+
+def _browse(kitty: str, manifest: str) -> None:
     import termios
     import tty
 

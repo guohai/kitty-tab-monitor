@@ -18,7 +18,7 @@ from unittest.mock import Mock, patch
 
 from kitty_tab_monitor.clipboard_upload import (
     Destination, PartialUploadError, REMOTE_ROOT, _ssh_destination, build_parser,
-    capture_png, clipboard_files, input_identity, remote_upload_command,
+    capture_png, claude_input_box, clipboard_files, input_identity, remote_upload_command,
     resolve_destination, upload_file, upload_png, upload_to_window,
 )
 from kitty_tab_monitor.kitty_rc import KittyRC
@@ -676,6 +676,72 @@ class UploadTests(unittest.TestCase):
         self.assertFalse(upload_to_window(rc, 7, "clip2png", preview=True)["pasted"])
         upload_to_window(rc, 7, "clip2png", paste=False, preview=True)
         preview.assert_not_called()
+
+    def claude_rc(self, attaches=True, prompt="\u276f"):
+        rule = "\u2500" * 40
+        before = f"  [Image #2] earlier screenshot\n{rule}\n{prompt} \n{rule}\n  \u23f5\u23f5 auto mode on"
+        after = before.replace(f"{prompt} \n", f"{prompt} [Image #3] \n")
+        rc = Mock()
+        rc.ls.return_value = [{"tabs": [{"windows": [{"id": 7}]}]}]
+        rc.send_key.return_value = True
+        rc.paste_text.return_value = True
+        rc.get_text_with_cursor.side_effect = lambda *_args, **_kwargs: (
+            after if attaches and rc.send_key.called else before, (3, 3))
+        return rc
+
+    @patch("kitty_tab_monitor.clipboard_upload.capture_png", side_effect=lambda output, clip: output.write_bytes(b"PNG test"))
+    def test_local_claude_attaches_the_clipboard_image_once(self, _capture):
+        # Claude Code also attaches the clipboard image on any paste, so a pasted path doubles it.
+        rc = self.claude_rc()
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch("kitty_tab_monitor.clipboard_upload.REMOTE_ROOT", temporary):
+            result = upload_to_window(rc, 7, "clip2png")
+            self.assertEqual(Path(result["path"]).read_bytes(), b"PNG test")
+        rc.send_key.assert_called_once_with(7, "ctrl+v")
+        rc.paste_text.assert_not_called()
+        self.assertTrue(result["pasted"])
+        self.assertEqual(result["attached"], "clipboard")
+
+    @patch("kitty_tab_monitor.clipboard_upload._ATTACH_POLL_SECONDS", 0.01)
+    @patch("kitty_tab_monitor.clipboard_upload._ATTACH_SECONDS", 0.05)
+    @patch("kitty_tab_monitor.clipboard_upload.capture_png", side_effect=lambda output, clip: output.write_bytes(b"PNG test"))
+    def test_local_claude_falls_back_to_the_path_when_no_image_appears(self, _capture):
+        rc = self.claude_rc(attaches=False)
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch("kitty_tab_monitor.clipboard_upload.REMOTE_ROOT", temporary):
+            result = upload_to_window(rc, 7, "clip2png")
+        rc.send_key.assert_called_once_with(7, "ctrl+v")
+        rc.paste_text.assert_called_once_with(7, shlex.quote(result["path"]) + " ")
+        self.assertTrue(result["pasted"])
+        self.assertNotIn("attached", result)
+
+    @patch("kitty_tab_monitor.clipboard_upload.upload_png", return_value=REMOTE_ROOT + "/image-test/snapshot.png")
+    @patch("kitty_tab_monitor.clipboard_upload.capture_png", side_effect=lambda output, clip: output.write_bytes(b"PNG test"))
+    def test_codex_remote_agents_and_copied_files_keep_pasting_paths(self, _capture, _upload):
+        remote = self.claude_rc()
+        remote.ls.return_value = self.make_rc().ls.return_value
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch("kitty_tab_monitor.clipboard_upload.REMOTE_ROOT", temporary):
+            source = Path(temporary) / "notes.txt"
+            source.write_text("notes")
+            cases = (("local Codex", self.claude_rc(prompt="\u203a"), None),
+                     ("remote Claude", remote, None),
+                     ("copied file", self.claude_rc(), source))
+            for name, rc, file in cases:
+                with self.subTest(name):
+                    self.assertTrue(upload_to_window(rc, 7, "clip2png", file)["pasted"])
+                    rc.send_key.assert_not_called()
+                    rc.paste_text.assert_called_once()
+
+    def test_claude_input_box_is_the_ruled_prompt_holding_the_cursor(self):
+        rule = "\u2500" * 40
+        box = f"output\n{rule}\n\u276f first line\n  second line\n{rule}\n  ? for shortcuts"
+        self.assertTrue(claude_input_box(box, (3, 5)))
+        self.assertTrue(claude_input_box(box, (4, 5)))
+        self.assertFalse(claude_input_box(box, (1, 1)))
+        self.assertFalse(claude_input_box(box.replace("\u276f", "\u203a"), (3, 5)))
+        self.assertFalse(claude_input_box(f"{rule}\n\u276f 1. Yes\n  2. No\n{rule}", (2, 3)))
+        self.assertFalse(claude_input_box("output\n\u276f draft\n  ? for shortcuts", (2, 3)))
 
     @patch("kitty_tab_monitor.kitty_rc.subprocess.run")
     def test_paste_transport_uses_bracketed_literal_stdin(self, run):

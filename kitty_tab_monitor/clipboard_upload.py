@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -25,6 +26,10 @@ _PNG_HEADER = b"\x89PNG\r\n\x1a\n"
 _HOST = re.compile(r"^(?:[\w.-]+@)?[\w.:[\]-]+$", re.ASCII)
 _PROMPT = re.compile(r"^[ \t]*[>\u276f\u203a\u25b6\u2794\u27a4][ \t]*(.*)$")
 _OPTION = re.compile(r"^\(?\d+[.)]\s+")
+_RULE_LINE = re.compile(r"^[ \t]*\u2500{8,}[ \t]*$")
+_IMAGE_TOKEN = re.compile(r"\[Image #(\d+)\]")
+_ATTACH_SECONDS = 6.0
+_ATTACH_POLL_SECONDS = 0.2
 _INPUT_FOOTER = re.compile(
     r"(?i)^[ \t]*(?:"
     r"[\u2500\u2501\u2550\u254c\u254d-]{3,}\s*$|"
@@ -307,6 +312,46 @@ def input_identity(text: str, cursor: tuple | None) -> tuple:
     raise ValueError("focus the agent's text input, then try the shortcut again")
 
 
+def claude_input_box(text: str, cursor: tuple | None) -> bool:
+    """Whether the cursor is in Claude Code's input: a `❯` row under a rule, closed by another rule."""
+    if cursor is None:
+        return False
+    lines = [line.rstrip("\r\n") for line in text.splitlines(keepends=True)]
+    row = cursor[0] - 1
+    if not 0 <= row < len(lines):
+        return False
+    top = next((i for i in range(row - 1, -1, -1) if _RULE_LINE.match(lines[i])), None)
+    bottom = next((i for i in range(row + 1, len(lines)) if _RULE_LINE.match(lines[i])), None)
+    if top is None or bottom is None:
+        return False
+    prompt = _PROMPT.match(lines[top + 1])
+    return (prompt is not None and lines[top + 1].lstrip().startswith("\u276f")
+            and not _OPTION.match(prompt.group(1)))
+
+
+def _latest_image(text: str) -> int:
+    return max((int(number) for number in _IMAGE_TOKEN.findall(text)), default=0)
+
+
+def attach_clipboard_image(rc: KittyRC, window_id: int, text: str) -> bool:
+    """Have local Claude Code attach the clipboard image itself; confirm a new image appeared.
+
+    Claude Code also attaches the macOS clipboard image on every paste, so pasting the
+    uploaded path would add the same picture twice. Its own Ctrl+V adds it once.
+    """
+    latest = _latest_image(text)
+    if not rc.send_key(window_id, "ctrl+v"):
+        return False
+    deadline = time.monotonic() + _ATTACH_SECONDS
+    while time.monotonic() < deadline:
+        time.sleep(_ATTACH_POLL_SECONDS)
+        current, _cursor = rc.get_text_with_cursor(
+            window_id, preserve_wrapped_lines=True, preserve_wrap_markers=True)
+        if _latest_image(current) > latest:
+            return True
+    return False
+
+
 def _run(command: list, **kwargs):
     result = subprocess.run(command, capture_output=True, **kwargs)
     if result.returncode:
@@ -482,12 +527,17 @@ def upload_to_window(rc: KittyRC, window_id: int, clip2png: str,
                 raise ValueError("target connection changed during upload (SSH destination)")
             if _connection_identity(current) != connection:
                 raise ValueError("target connection changed during upload (foreground session)")
-            if input_identity(*rc.get_text_with_cursor(
-                    window_id, preserve_wrapped_lines=True, preserve_wrap_markers=True)) != initial_input:
+            screen = rc.get_text_with_cursor(
+                window_id, preserve_wrapped_lines=True, preserve_wrap_markers=True)
+            if input_identity(*screen) != initial_input:
                 raise ValueError("agent draft, cursor, or input context changed during upload")
-            text = " ".join(shlex.quote(path) for path in paths) + " "
-            if not rc.paste_text(window_id, text):
-                raise RuntimeError("kitty rejected the paste")
+            if (destination is None and not copied_files and claude_input_box(*screen)
+                    and attach_clipboard_image(rc, window_id, screen[0])):
+                result["attached"] = "clipboard"
+            else:
+                text = " ".join(shlex.quote(path) for path in paths) + " "
+                if not rc.paste_text(window_id, text):
+                    raise RuntimeError("kitty rejected the paste")
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
             result["reason"] = str(error)
             return result

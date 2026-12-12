@@ -231,21 +231,22 @@ class KittyRC:
         r = self._run(["focus-window", "--match", f"id:{window_id}"])
         return r.returncode == 0
 
-    def launch_focused_overlay(
-        self, window_id: int, command: list[str], *, title: str, wait: bool = False,
-    ) -> bool:
+    def launch_focused_overlay(self, window_id: int, command: list[str], *, title: str) -> bool:
         """Open an overlay for the window currently receiving keyboard input."""
         if not any(w["window_id"] == window_id and w["has_keyboard_focus"]
                    for w in iter_windows(self.ls())):
             return False
-        target = f"id:{window_id} and state:focused"
+        return self._launch_overlay(f"id:{window_id} and state:focused", command, title=title)
+
+    def _launch_overlay(self, target: str, command: list[str], *, title: str) -> bool:
+        # Never pass `--wait-for-child-to-exit`: kitty 0.48 does not answer it after the
+        # child exits, which leaves the caller blocked.
         r = self._run([
             "launch", "--type=overlay", f"--title={title}",
-            "--match", f"window_id:{window_id} and state:focused",
-            "--source-window", target, *(["--wait-for-child-to-exit"] if wait else []),
+            "--match", target.replace("id:", "window_id:", 1), "--source-window", target,
             "--", *command,
-        ], timeout=86410 if wait else 8)
-        return r.returncode == 0 and (not wait or r.stdout.strip() == b"0")
+        ], timeout=8)
+        return r.returncode == 0
 
 
 def iter_windows(ls_data: list):

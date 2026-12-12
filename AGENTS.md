@@ -78,6 +78,13 @@ Never answer password, passphrase, PIN, OTP, token, or other secret-entry prompt
   sockets owned by the current user, and require `KTM_SOCKET` when discovery is ambiguous.
 - Exclude the monitor's own kitty window and honor configured title include/exclude rules.
 - Target terminal windows by kitty window ID even when their tabs are not visible.
+- For a clipboard image sent to Claude Code on this machine, send Claude's Ctrl+V instead of
+  pasting the uploaded path, and confirm a new `[Image #N]`. Claude Code attaches the macOS
+  clipboard image on every paste, so a pasted path adds the picture twice. Fall back to the path
+  only when no new image appears. Remote agents, Codex, and copied files keep the path paste.
+- Never use kitty's `launch --wait-for-child-to-exit`: kitty 0.48 does not answer after the
+  child exits, which blocks the caller. The lightbox opens without waiting, owns a copy of
+  temporary preview files, and deletes it on exit.
 - For an Enter-only action, inspect kitty's cursor metadata. If visible text begins at the
   cursor after the input prompt, treat it as a ghost suggestion and retype the exact visible
   suggestion plus Enter through `send-text`; otherwise preserve the normal carriage-return path.
@@ -157,3 +164,7 @@ Never answer password, passphrase, PIN, OTP, token, or other secret-entry prompt
 - Run `python3 -m unittest discover -s tests -v` after behavior changes.
 - Run `python3 -m compileall -q kitty_tab_monitor tests`, `python3 -m json.tool config.json`,
   `bash -n install.sh run.sh`, and `git diff --check` before handoff.
+- After changing clipboard upload, the lightbox, or kitty launches, run
+  `KTM_LIVE_KITTY_TEST=1 python3 -m unittest tests.test_live_kitty -v` with an image on the
+  clipboard. It drives real kitty, tmux, Claude Code, and Codex in background tabs; mocked kitty
+  and agents cannot show how those programs actually respond.
