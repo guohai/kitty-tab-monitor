@@ -66,6 +66,37 @@ The overlay wraps text in a centered column and keeps **Enter: close** near the 
 
 The monitor can type replies into live terminals, including background tabs. Use `window_title_include` in `config.json` to restrict it to specific tabs, and start with `--dry-run` to check its decisions. The configured model receives the relevant visible prompt and basic tab and workspace context. Secret prompts and unfinished human prerequisites are held for review.
 
+### Add personal approval rules
+
+1. Create or open `approval-rules.local.md` beside `config.json`. If you start the monitor with `--config /path/to/custom.json`, put the rules file beside `custom.json`.
+2. Write one `rule_id: value` line for each bundled rule you want to tighten. Add Markdown bullets for restrictions specific to your workflow. This example allows one-time approvals and requires manual review for test database changes and deployments.
+
+   ```text
+   approval.preference: one_time
+   approval.test_database: manual_review
+
+   - Require human review before running a deployment command.
+   ```
+
+3. Stop the running monitor and start it with `./run.sh --dry-run`. Check a matching prompt for the expected approval or hold in the monitor log. When you're satisfied, stop the dry run and restart with your usual flags. The monitor loads rules at startup.
+
+| Rule ID | Accepted value | Effect |
+| --- | --- | --- |
+| `approval.preference` | `one_time` | Allow safe one-time approvals. Hold menus that only offer persistent permission or auto mode. |
+| `approval.preference` | `manual_review` | Require review for every approval or continuation. |
+| `approval.workspace_edits` | `manual_review` | Require review for workspace file edits. |
+| `approval.test_database` | `manual_review` | Require review for local test database resets and cleanup. |
+| `approval.claude_job_artifacts` | `manual_review` | Require review for writes to Claude job artifacts. |
+| `approval.temporary_artifacts` | `manual_review` | Require review for temporary artifact writes and cleanup. |
+| `approval.process_stop` | `manual_review` | Require review for stopping processes. |
+| `approval.user_service_restart` | `manual_review` | Require review for restarting a user-scoped service. |
+
+The monitor replaces the matching [bundled rule](kitty_tab_monitor/approval-rules.md) before sending the effective policy to the model. Each ID can appear once. An unknown ID or invalid value is reported in the monitor log and blocks the model request. Markdown bullets add restrictions alongside the effective rules and external prerequisites.
+
+For a user's personal rule, edit `approval-rules.local.md`. Git ignores this file in the checkout. Edit the bundled policy to change the defaults for everyone. The configured model receives the personal rules, so keep credentials out of the file. If you use a custom `system_prompt`, include `{approval_rules}` where the merged rules should appear.
+
+### Retries and logs
+
 Retryable agent capacity errors can trigger retries after 5, 10, and 30 minutes when the input is clear. The monitor logs decisions in `~/.local/share/kitty-tab-monitor/monitor.log`.
 
 Run `./run.sh --help` for configuration options.

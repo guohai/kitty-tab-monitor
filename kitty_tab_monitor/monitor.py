@@ -57,6 +57,12 @@ _MANUAL_MODE_ON = re.compile(r"(?im)\bmanual mode on\b")
 _TRANSIENT_MODEL_RETRY_DELAYS = (5 * 60.0, 10 * 60.0, 30 * 60.0)
 _TRANSIENT_MODEL_RESULT_GRACE_SECONDS = 60.0
 _RETRY_ENTER_DELAY_SECONDS = 0.25
+_RETRY_DRAFT_READS = 4
+_RETRY_SEPARATOR = re.compile(r"[─━═┄┅-]{3,}")
+_RETRY_MODE_HINT = re.compile(
+    r"^((?:auto mode|manual mode|plan mode|accept edits) on)"
+    r"(?: \(shift\+tab to cycle\))?(?:\s*[·-]\s*(?:←\s*)?for agents)?\s*$", re.I,
+)
 _RETRY_UI_LINE = re.compile(
     r"(?i)^\s*(?:"
     r"\?\s+for shortcuts\b[^\r\n]*|"
@@ -67,7 +73,7 @@ _RETRY_UI_LINE = re.compile(
 )
 _RETRY_INPUT_FOOTER = re.compile(
     r"(?i)^\s*(?:"
-    r"[─━═┄┅-]{3,}|"
+    rf"{_RETRY_SEPARATOR.pattern}|"
     r"(?:auto mode|manual mode|plan mode|accept edits) on\b.*|"
     r"← for agents\b.*|"
     r"[\w.-]+\s+(?:minimal|low|medium|high|xhigh|max|ultra)\s+·\s+(?:[/~]|[A-Z]:\\).*"
@@ -920,22 +926,39 @@ class Monitor:
             return ""
         return candidate
 
-    def _retry_context_signature(self, text: str) -> str | None:
+    def _retry_context(self, text: str) -> tuple | None:
         prompt = self._retry_prompt(text)
         if prompt is None:
             return None
-        neutral = text[:prompt.start("value")] + text[prompt.end("value"):]
-        lines = []
-        for line in neutral.splitlines():
-            if not line.strip() or _RETRY_UI_LINE.fullmatch(line):
+        transcript = "\n".join(
+            line for line in text[:prompt.start()].splitlines()
+            if line.strip() and not _RETRY_UI_LINE.fullmatch(line)
+            and not _RETRY_SEPARATOR.fullmatch(line.strip())
+        )
+        footer = []
+        for line in text[prompt.end():].splitlines():
+            if not line.strip() or _RETRY_UI_LINE.fullmatch(line) or _RETRY_SEPARATOR.fullmatch(line.strip()):
                 continue
             if _TMUX_STATUS_LINE.match(line.lstrip()):
-                # Unlike the ordinary screen hash, retain tmux target labels.
-                line = "tmux target: " + re.sub(
+                line = re.sub(
                     r"\b\d{1,2}:\d{2}(?::\d{2})?\b", "<clock>", line,
                 )
-            lines.append(line.rstrip())
-        return signature("\n".join(lines), self.cfg.capture_lines)
+            footer.append(_RETRY_MODE_HINT.sub(r"\1", line.strip()))
+        return _stable_tail(transcript, self.cfg.capture_lines).splitlines(), prompt[0].lstrip()[0], footer
+
+    def _retry_context_matches(self, expected: tuple, text: str) -> bool:
+        current = self._retry_context(text)
+        if current == expected:
+            return True
+        if current is None or current[1:] != expected[1:]:
+            return False
+        # A composer redraw can move a couple of transcript rows over the top edge.
+        shorter, longer = sorted((expected[0], current[0]), key=len)
+        if not shorter or not 0 < len(longer) - len(shorter) <= 2 or longer[-len(shorter):] != shorter:
+            return False
+        transcript = "\n".join(shorter)
+        return (looks_like_transient_agent_model_failure(transcript, self.cfg.capture_lines)
+                or looks_like_classifier_retry_offer(transcript, self.cfg.capture_lines))
 
     def _submit_retry(self, wid: int, text: str) -> bool:
         def stopped(reason):
@@ -946,16 +969,21 @@ class Monitor:
         prompt = self._retry_prompt(text)
         if prompt is None or prompt.group("value").strip() not in ("", _CODEX_EMPTY_PLACEHOLDER):
             return False
-        expected_context = self._retry_context_signature(text)
+        expected_context = self._retry_context(text)
         if not self.rc.send_text(wid, "retry"):
             return stopped("retry text transport failed")
 
-        # Let the agent finish its paste burst before sending a real Enter key.
-        time.sleep(_RETRY_ENTER_DELAY_SECONDS)
-        try:
-            cursor_text, cursor = self.rc.get_text_with_cursor(wid, preserve_wrapped_lines=True)
-        except Exception:  # noqa: BLE001 - never submit without checking our input
-            return stopped("retry cursor metadata unavailable")
+        # Wait for remote redraws without retyping the draft.
+        for _ in range(_RETRY_DRAFT_READS):
+            time.sleep(_RETRY_ENTER_DELAY_SECONDS)
+            try:
+                cursor_text, cursor = self.rc.get_text_with_cursor(wid, preserve_wrapped_lines=True)
+            except Exception:  # noqa: BLE001 - never submit without checking our input
+                return stopped("retry cursor metadata unavailable")
+            visible_prompt = self._retry_prompt(cursor_text)
+            if (visible_prompt is None or visible_prompt["value"].strip() != prompt["value"].strip()
+                    or not self._retry_context_matches(expected_context, cursor_text)):
+                break
         if cursor is None:
             return stopped("retry cursor metadata unavailable")
         lines = cursor_text.splitlines()
@@ -976,7 +1004,7 @@ class Monitor:
         if (final_prompt is None or final_prompt.group("value").rstrip() != "retry"
                 or looks_like_pager(final)
                 or looks_like_password(final, self.cfg.capture_lines, self.extra_password_patterns)
-                or self._retry_context_signature(final) != expected_context):
+                or not self._retry_context_matches(expected_context, final)):
             return stopped("retry context changed before Enter")
         if not self.rc.send_key(wid, "enter"):
             return stopped("retry Enter transport failed")
@@ -1296,6 +1324,7 @@ class Monitor:
             return
 
         tail = decision_surface
+        personal_rules = bool(getattr(self.cfg, "local_approval_rules", "").strip())
 
         decision = self._local_continuation_decision(
             text,
@@ -1305,11 +1334,12 @@ class Monitor:
         if decision is not None:
             tail = self._pending_input_surface(text, self.cfg.capture_lines) or tail
             context = self._prerequisite_context(tail)
-            if context:
-                # A short answer can still assert completion of an arbitrary
-                # external task. Have the model evaluate the preceding turn too.
+            if context or personal_rules:
+                # Review the preceding turn and any personal restrictions before submitting.
                 decision = None
-        if decision is None:
+                if personal_rules and not context:
+                    tail = interaction_surface(text, self.cfg.capture_lines)
+        if decision is None and not personal_rules:
             decision = self._local_file_edit_decision(text)
         err = None
         hold_reason = self._prerequisite_hold_reason(tail, text)

@@ -142,6 +142,36 @@ class MonitorActionTests(unittest.TestCase):
         monitor.rc.send_key.assert_called_once_with(11, "enter")
 
     @patch("kitty_tab_monitor.monitor.time.sleep")
+    def test_retry_waits_for_remote_draft_and_accepts_composer_redraw(self, sleep):
+        before = (
+            "Older transcript row\n"
+            "Inspect the app\n"
+            "● API Error: 500 Dedicated Claude account is unavailable (not_schedulable). "
+            "This is a server-side issue, usually temporary.\n"
+            "────────────\n"
+            "❯ \n"
+            "────────────\n"
+            "auto mode on (shift+tab to cycle) · ← for agents\n"
+            "[work] 0:claude* 1:zsh- 19:17"
+        )
+        after = before.split("\n", 1)[1].replace("❯ ", "❯ retry").replace(
+            "auto mode on (shift+tab to cycle) · ← for agents", "auto mode on",
+        ).replace("────────────", "──────────────").replace("19:17", "19:18")
+        monitor = self.make_monitor()
+        monitor.rc = Mock()
+        monitor.rc.send_text.return_value = True
+        monitor.rc.send_key.return_value = True
+        monitor.rc.get_text_with_cursor.side_effect = [(before, (5, 3)), (after, (4, 8))]
+        monitor.rc.get_text.return_value = after
+
+        self.assertTrue(monitor._submit_retry(11, before))
+
+        self.assertEqual(sleep.call_count, 2)
+        monitor.rc.send_text.assert_called_once_with(11, "retry")
+        monitor.rc.send_key.assert_called_once_with(11, "enter")
+        monitor.rc.focus_window.assert_not_called()
+
+    @patch("kitty_tab_monitor.monitor.time.sleep")
     def test_retry_still_checks_final_input_task_and_tmux_target(self, _sleep):
         before = self.codex_capacity_placeholder_screen()
         typed = before.replace("Ask Codex to do anything", "retry")
@@ -1872,6 +1902,32 @@ class MonitorActionTests(unittest.TestCase):
                 self.assertIsNotNone(decision)
                 self.assertEqual(decision["text_to_send"], "")
                 self.assertTrue(decision["press_enter"])
+
+    @patch("kitty_tab_monitor.monitor.decide")
+    def test_personal_restrictions_apply_to_local_approval_shortcuts(self, decide_mock):
+        decide_mock.return_value = ({
+            "is_waiting": True, "action": "none", "text_to_send": "", "press_enter": False,
+            "confidence": 1.0, "reason": "personal rule requires review",
+        }, None)
+        for text in (
+            "Do you want to make this edit to deploy.sh?\n"
+            "❯ 1. Yes\n  2. Yes, and switch to accept edits\n  3. No",
+            "❯ continue\nmanual mode on",
+        ):
+            with self.subTest(text=text):
+                monitor = self.make_monitor()
+                monitor.cfg.local_approval_rules = "Hold approvals and continuations for review."
+                monitor.rc = Mock()
+                monitor.awake = Mock()
+                monitor.rc.ls.return_value = self.window_listing()
+                monitor.rc.get_text.return_value = text
+                decide_mock.reset_mock()
+
+                monitor.tick()
+                monitor.tick()
+
+                decide_mock.assert_called_once()
+                monitor.rc.send_text.assert_not_called()
 
     @patch("kitty_tab_monitor.monitor.decide")
     def test_short_continuation_reviews_preceding_turn(self, decide_mock):

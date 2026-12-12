@@ -1,4 +1,5 @@
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -44,43 +45,24 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.extra_running_patterns, [])
         self.assertEqual(config.extra_continuation_values, [])
 
-    def test_configured_prompt_uses_dynamic_auto_mode_policy(self):
-        project_config = Path(__file__).resolve().parent.parent / "config.json"
+    def test_local_approval_rules_follow_the_selected_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "custom.json"
+            path.write_text('{"system_prompt": ["Custom policy.", "Another line."]}')
+            (root / "approval-rules.local.md").write_text("- Review deployment approvals manually.")
 
-        with patch.dict(os.environ, {}, clear=True):
-            config = Config.load(str(project_config))
+            config = Config.load(str(path))
 
-        self.assertFalse(config.auto_mode)
-        self.assertIn("{auto_mode_policy}", config.system_prompt)
-        self.assertIn('"always allow"/"don\'t ask again"', config.system_prompt)
-        self.assertIn("choose the persistent approval", config.system_prompt)
-        self.assertIn("does not make an unsafe current command safe", config.system_prompt)
-        self.assertIn(
-            "A prompt may be written in any language",
-            config.system_prompt,
-        )
-        self.assertIn("Japanese, and Korean", config.system_prompt)
-        self.assertIn("Apply identical safety rules regardless of language", config.system_prompt)
-        self.assertIn("bottom-most Claude input line", config.system_prompt)
-        self.assertIn("ghost suggestion", config.system_prompt)
-        self.assertIn("cursor-confirmed Claude ghost suggestion", config.system_prompt)
-        self.assertIn("from the user or anyone else", config.system_prompt)
-        self.assertIn("Never invent a completion report", config.system_prompt)
-        self.assertIn("all required prerequisites", config.system_prompt)
-        self.assertIn("A failed tool call is not completion", config.system_prompt)
-        self.assertIn("command begins above captured screen", config.system_prompt)
-        self.assertIn("Never claim the full command is visible", config.system_prompt)
-        self.assertIn("ordinary test artifacts under an OS temporary directory", config.system_prompt)
-        self.assertIn("relative paths after `cd`", config.system_prompt)
-        self.assertIn("`adb pull`", config.system_prompt)
-        self.assertIn("does not upload data or mutate the device", config.system_prompt)
-        self.assertIn("Any narrowly matched name-based kill", config.system_prompt)
-        self.assertIn("`pkill -f adbproxy.py`", config.system_prompt)
-        self.assertIn("only an example, not an allowlisted name", config.system_prompt)
-        self.assertIn("cleanup of matching temporary artifacts", config.system_prompt)
-        self.assertIn("Generic runtime names such as", config.system_prompt)
-        self.assertIn("Restarting a user-scoped service", config.system_prompt)
-        self.assertIn("system-wide service restart", config.system_prompt)
+        self.assertEqual(config.system_prompt, "Custom policy.\nAnother line.")
+        self.assertEqual(config.local_approval_rules, "- Review deployment approvals manually.")
+
+    def test_local_approval_rules_are_optional(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Config.load(str(Path(directory) / "config.json"))
+
+        self.assertEqual(config.system_prompt, "")
+        self.assertEqual(config.local_approval_rules, "")
 
 
 if __name__ == "__main__":

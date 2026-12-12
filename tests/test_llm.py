@@ -82,6 +82,7 @@ class PromptTests(unittest.TestCase):
             openai_base_url="https://example.test/v1",
             model="test-model",
             system_prompt="",
+            local_approval_rules="- Ask me before approving deployment commands.",
             user_prompt_template="",
         )
 
@@ -144,6 +145,11 @@ class PromptTests(unittest.TestCase):
         self.assertIn("from the user or anyone else", system_prompt)
         self.assertIn("Never invent a completion report", system_prompt)
         self.assertIn("all required prerequisites", system_prompt)
+        self.assertIn("## Personal approval rules", system_prompt)
+        self.assertIn("Apply these additional restrictions", system_prompt)
+        self.assertIn("Every approval must satisfy the bundled safety rules", system_prompt)
+        self.assertIn("Ask me before approving deployment commands.", system_prompt)
+        self.assertNotIn("Ask me before approving deployment commands.", user_prompt)
         self.assertIn("A failed tool call is not completion", system_prompt)
         self.assertIn("command begins above captured screen", system_prompt)
         self.assertIn("Never claim the full command is visible", system_prompt)
@@ -163,6 +169,45 @@ class PromptTests(unittest.TestCase):
         self.assertIn("Current directory: /repo/src", user_prompt)
         self.assertIn("Session: local", user_prompt)
         self.assertIn("literal {workspace}", user_prompt)
+
+    @patch("kitty_tab_monitor.llm._post_stream")
+    def test_named_personal_overrides_replace_default_rules_before_model_call(self, post_stream):
+        post_stream.return_value = (json.dumps({
+            "is_waiting": True, "action": "none", "text_to_send": "",
+            "press_enter": False, "confidence": 0.9, "reason": "Personal review required",
+        }), None)
+        config = SimpleNamespace(
+            openai_api_key="test-key", model="test-model", auto_mode=True,
+            system_prompt="", user_prompt_template="",
+            local_approval_rules=(
+                "approval.preference: one_time\napproval.test_database: manual_review"
+            ),
+        )
+
+        _, error = decide(config, "agent", "prompt")
+
+        self.assertIsNone(error)
+        system = post_stream.call_args.args[1]["messages"][0]["content"]
+        self.assertIn("Choose a safe one-time approval", system)
+        self.assertIn("Require manual review for this category: Local test database resets", system)
+        self.assertIn("Never invent a completion report", system)
+        self.assertNotIn("choose the persistent approval", system)
+        self.assertNotIn("Auto mode is preferred", system)
+        self.assertNotIn("local Docker test database", system)
+        self.assertNotIn("approval.preference:", system)
+
+    @patch("kitty_tab_monitor.llm._post_stream")
+    def test_invalid_named_personal_override_never_reaches_the_model(self, post_stream):
+        config = SimpleNamespace(
+            openai_api_key="test-key", model="test-model", system_prompt="", user_prompt_template="",
+            local_approval_rules="approval.preference: persistent",
+        )
+
+        decision, error = decide(config, "agent", "prompt")
+
+        self.assertIsNone(decision)
+        self.assertIn("requires one_time or manual_review", error)
+        post_stream.assert_not_called()
 
     @patch("kitty_tab_monitor.llm._post_stream")
     def test_auto_mode_flag_enables_auto_mode_preference(self, post_stream):

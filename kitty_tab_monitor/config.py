@@ -77,7 +77,8 @@ class Config:
     log_file: str = "~/.local/share/kitty-tab-monitor/monitor.log"
 
     # --- prompts (may be given as a list of lines in config.json; joined on load) ---
-    system_prompt: str = ""                     # "" => llm.py DEFAULT_SYSTEM_PROMPT
+    system_prompt: str = ""                     # legacy override for the bundled approval prompt
+    local_approval_rules: str = field(default="", init=False)
     # Default template tokens: {tab_title}, {workspace}, {cwd}, and {screen_text}.
     user_prompt_template: str = ""
 
@@ -87,7 +88,7 @@ class Config:
         cfg_path = Path(path).expanduser() if path else None
         if cfg_path and cfg_path.exists():
             data = json.loads(cfg_path.read_text() or "{}")
-        known = {f.name for f in dataclasses.fields(cls)}
+        known = {f.name for f in dataclasses.fields(cls) if f.init}
         cfg = cls(**{k: v for k, v in data.items() if k in known})
 
         # Prompts are authored as line arrays in config.json for readability; join them.
@@ -95,6 +96,12 @@ class Config:
             cfg.system_prompt = "\n".join(cfg.system_prompt)
         if isinstance(cfg.user_prompt_template, list):
             cfg.user_prompt_template = "\n".join(cfg.user_prompt_template)
+
+        config_dir = cfg_path.parent if cfg_path else Path(__file__).resolve().parent.parent
+        try:
+            cfg.local_approval_rules = (config_dir / "approval-rules.local.md").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            pass
 
         # Overlay a sibling .env file (next to config.json); a real shell
         # environment variable still wins over the .env file.
