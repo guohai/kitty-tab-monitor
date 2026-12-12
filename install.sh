@@ -35,7 +35,10 @@ Done editing kitty.conf.
 Next steps:
   1) Fully quit and reopen kitty (remote-control changes need a restart).
   2) Put your credentials in .env (next to config.json):
-        OPENAI_API_KEY=...      OPENAI_BASE_URL=...   # gateway or api.openai.com/v1
+        KTM_API_KEY=...      KTM_BASE_URL=...   # gateway or api.openai.com/v1
+        KTM_MODEL=gpt-6.2-sol
+     The assistant pane (Ctrl+Option+Cmd+E) shares these; for its own endpoint, set:
+        KTM_ASSISTANT_API_KEY=...   KTM_ASSISTANT_BASE_URL=...
      If kitty uses allow_remote_control password, also set:
         KITTY_RC_PASSWORD=...
   3) In kitty, open a dedicated tab and name it so the monitor ignores itself:

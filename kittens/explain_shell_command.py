@@ -1,4 +1,4 @@
-"""Request shell help for the Kitty window that received the shortcut."""
+"""Open the assistant pane for the Kitty window that received the shortcut."""
 from __future__ import annotations
 
 from pathlib import Path

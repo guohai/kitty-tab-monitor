@@ -62,7 +62,7 @@ class MonitorOwnershipTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / "monitor.lock"
-        self.config = Config(openai_api_key="test-value")
+        self.config = Config(api_key="test-value")
         self.mon = Mock()
         self.mon.rc.socket = "unix:/tmp/kitty-test"
         self.log = Mock()

@@ -38,8 +38,8 @@ class PostStreamTests(unittest.TestCase):
     ):
         urlopen.return_value = FakeResponse([b": keepalive\n", b": keepalive\n"])
         config = SimpleNamespace(
-            openai_api_key="test-key",
-            openai_base_url="https://example.test/v1",
+            api_key="test-key",
+            base_url="https://example.test/v1",
         )
 
         text, error = _post_stream(config, {"model": "test-model"})
@@ -55,14 +55,27 @@ class PostStreamTests(unittest.TestCase):
         ])
         urlopen.return_value = response
         config = SimpleNamespace(
-            openai_api_key="test-key",
-            openai_base_url="https://example.test/v1",
+            api_key="test-key",
+            base_url="https://example.test/v1",
         )
 
         text, error = _post_stream(config, {"model": "test-model"})
 
         self.assertEqual(text, '{"action":"none"}')
         self.assertIsNone(error)
+
+    @patch("kitty_tab_monitor.llm.urllib.request.urlopen")
+    def test_error_object_inside_a_stream_is_reported(self, urlopen):
+        urlopen.return_value = FakeResponse([
+            b'data: {"error":{"message":"upstream overloaded"}}\n',
+            b"data: [DONE]\n",
+        ])
+        config = SimpleNamespace(api_key="test-key", base_url="https://example.test/v1")
+
+        text, error = _post_stream(config, {"model": "test-model"})
+
+        self.assertIsNone(text)
+        self.assertEqual(error, "stream error: upstream overloaded")
 
 
 class PromptTests(unittest.TestCase):
@@ -78,8 +91,8 @@ class PromptTests(unittest.TestCase):
         }
         post_stream.return_value = (json.dumps(response), None)
         config = SimpleNamespace(
-            openai_api_key="test-key",
-            openai_base_url="https://example.test/v1",
+            api_key="test-key",
+            base_url="https://example.test/v1",
             model="test-model",
             system_prompt="",
             local_approval_rules="- Ask me before approving deployment commands.",
@@ -177,7 +190,7 @@ class PromptTests(unittest.TestCase):
             "press_enter": False, "confidence": 0.9, "reason": "Personal review required",
         }), None)
         config = SimpleNamespace(
-            openai_api_key="test-key", model="test-model", auto_mode=True,
+            api_key="test-key", model="test-model", auto_mode=True,
             system_prompt="", user_prompt_template="",
             local_approval_rules=(
                 "approval.preference: one_time\napproval.test_database: manual_review"
@@ -199,7 +212,7 @@ class PromptTests(unittest.TestCase):
     @patch("kitty_tab_monitor.llm._post_stream")
     def test_invalid_named_personal_override_never_reaches_the_model(self, post_stream):
         config = SimpleNamespace(
-            openai_api_key="test-key", model="test-model", system_prompt="", user_prompt_template="",
+            api_key="test-key", model="test-model", system_prompt="", user_prompt_template="",
             local_approval_rules="approval.preference: persistent",
         )
 
@@ -220,8 +233,8 @@ class PromptTests(unittest.TestCase):
             "reason": "No prompt",
         }), None)
         config = SimpleNamespace(
-            openai_api_key="test-key",
-            openai_base_url="https://example.test/v1",
+            api_key="test-key",
+            base_url="https://example.test/v1",
             model="test-model",
             auto_mode=True,
             system_prompt="",
@@ -250,8 +263,8 @@ class PromptTests(unittest.TestCase):
             "reason": "No prompt",
         }), None)
         config = SimpleNamespace(
-            openai_api_key="test-key",
-            openai_base_url="https://example.test/v1",
+            api_key="test-key",
+            base_url="https://example.test/v1",
             model="test-model",
             auto_mode=False,
             system_prompt="Custom safety policy.",
@@ -279,8 +292,8 @@ class PromptTests(unittest.TestCase):
         })
         post_stream.side_effect = [("", None), (response, None)]
         config = SimpleNamespace(
-            openai_api_key="test-key",
-            openai_base_url="https://example.test/v1",
+            api_key="test-key",
+            base_url="https://example.test/v1",
             model="test-model",
             system_prompt="",
             user_prompt_template="",
@@ -296,8 +309,8 @@ class PromptTests(unittest.TestCase):
     @patch("kitty_tab_monitor.llm._post_stream", return_value=("", None))
     def test_reports_blank_model_response_after_retry(self, post_stream):
         config = SimpleNamespace(
-            openai_api_key="test-key",
-            openai_base_url="https://example.test/v1",
+            api_key="test-key",
+            base_url="https://example.test/v1",
             model="test-model",
             system_prompt="",
             user_prompt_template="",
@@ -308,6 +321,24 @@ class PromptTests(unittest.TestCase):
         self.assertIsNone(decision)
         self.assertEqual(error, "empty model response after retry")
         self.assertEqual(post_stream.call_count, 2)
+
+    @patch("kitty_tab_monitor.llm._post_stream")
+    def test_retries_once_after_an_error_inside_the_stream(self, post_stream):
+        config = SimpleNamespace(api_key="test-key", base_url="https://example.test/v1", model="test-model",
+                                 system_prompt="", user_prompt_template="")
+        reply = json.dumps({"is_waiting": False, "action": "none", "text_to_send": "", "press_enter": False,
+                            "confidence": 0.9, "reason": "No prompt"})
+        post_stream.side_effect = [(None, "stream error: overloaded"), (reply, None)]
+        decision, error = decide(config, "agent", "prompt")
+        self.assertIsNone(error)
+        self.assertEqual(decision["action"], "none")
+
+        post_stream.side_effect = [(None, "stream error: overloaded"), (None, "stream error: overloaded"),
+                                   (reply, None)]
+        decision, error = decide(config, "agent", "prompt")
+        self.assertIsNone(decision)
+        self.assertEqual(error, "stream error: overloaded")
+        self.assertEqual(post_stream.call_count, 4)
 
     @patch("kitty_tab_monitor.llm._post_stream")
     def test_marks_remote_session_without_trusting_local_workspace(self, post_stream):
@@ -321,8 +352,8 @@ class PromptTests(unittest.TestCase):
         }
         post_stream.return_value = (json.dumps(response), None)
         config = SimpleNamespace(
-            openai_api_key="test-key",
-            openai_base_url="https://example.test/v1",
+            api_key="test-key",
+            base_url="https://example.test/v1",
             model="test-model",
             system_prompt="",
             user_prompt_template="",

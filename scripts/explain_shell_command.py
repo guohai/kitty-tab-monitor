@@ -1,4 +1,4 @@
-"""Entry point for Kitty's local shell help shortcut and overlay."""
+"""Entry point for the Ctrl+Option+Cmd+E shortcut: open or focus the assistant pane."""
 import sys
 from pathlib import Path
 

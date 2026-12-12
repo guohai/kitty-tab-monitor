@@ -1,20 +1,20 @@
 # kitty-tab-monitor
 
-Automate safe coding-agent approvals across Kitty tabs, upload clipboard files and images with a preview lightbox, and get copyable help for shell commands. Works with local shells, SSH, mosh, and tmux.
+Automate safe coding-agent approvals across Kitty tabs, upload clipboard files and images with a preview lightbox, and ask a side-pane assistant about any window. Works with local shells, SSH, mosh, and tmux.
 
 ## Quick start
 
 You need Kitty, Python 3.8+, and an OpenAI-compatible endpoint with an API key for model-backed features.
 
 1. From the checkout, run `./install.sh` to enable Kitty remote control. Quit and reopen Kitty.
-2. Copy `.env.example` to `.env` if you haven't configured it yet. Set `OPENAI_API_KEY` and `OPENAI_BASE_URL`. Set `KTM_MODEL` if your endpoint uses a different model than `config.json`.
+2. Copy `.env.example` to `.env` if you haven't configured it yet. Set `KTM_API_KEY`, `KTM_BASE_URL`, and `KTM_MODEL` (default `gpt-6.2-sol`). The [assistant pane](#assistant-pane) shares this endpoint unless you give it its own.
 3. From a dedicated local Kitty tab, run `./run.sh --dry-run` to preview approval decisions. Stop with Ctrl+C, then start the monitor:
 
    ```sh
    ./run.sh --keep-awake --shell-failure-help
    ```
 
-`--keep-awake` prevents system sleep during detected work and for a 10-minute grace period. `--shell-failure-help` enables automatic hints for shell failures. Run one monitor per Kitty socket. Use `KTM_SOCKET` to select a specific socket.
+`--keep-awake` prevents system sleep during detected work and for a 10-minute grace period. `--shell-failure-help` opens the assistant pane with an explanation when a shell command fails. Run one monitor per Kitty socket. Use `KTM_SOCKET` to select a specific socket.
 
 ## macOS shortcuts
 
@@ -26,7 +26,7 @@ python3 scripts/install_clipboard_shortcut.py
 
 Use `--clip2png /path/to/clip2png` if the installer can't find it, or `--hotkey` to choose a different binding.
 
-- **Ctrl+Option+Cmd+E** explains the last completed shell command and its output.
+- **Ctrl+Option+Cmd+E** opens the assistant pane beside the current window, or moves focus between the pane and that window.
 - **Ctrl+Option+Cmd+B** shows or hides the tab bar in the current Kitty window.
 - **Ctrl+Option+Cmd+S** saves the current Kitty OS window's tabs to `~/.config/kitty/sessions/kitty-tab-monitor.kitty-session`.
 - **Ctrl+Option+Cmd+L** restores that saved Kitty session.
@@ -58,13 +58,36 @@ kitty @ set-user-vars --match id:7 ktm_ssh_host=Genie
 
 Replace `7` with the target window ID. Put any custom port or identity in the SSH alias.
 
-## Shell command help
+## Assistant pane
 
-**Manual help** reads the last completed command and its full available output from Kitty shell integration or the terminal transcript. It gives a short fix for straightforward errors and a fuller explanation for substantial output. If the model rejects a request for length, the shortcut retries with an excerpt and labels the result.
+The assistant explains and discusses another Kitty window in a split beside it. It reads that window's screen and keeps its own conversation for each window. It never types into, focuses, or changes the window it reads. An agent running there doesn't see the conversation, which uses none of the agent's context.
 
-**Automatic help** runs with `--shell-failure-help`. It waits one second after detecting a failure, then sends the visible command and a short output excerpt to the model. If the model is unavailable, common errors get a local hint. Automatic hints appear when the original shell is focused and idle.
+By default, the assistant uses the monitor's `KTM_API_KEY`, `KTM_BASE_URL`, and `KTM_MODEL`. To give it a separate endpoint, set its own values in `.env`:
 
-The overlay wraps text in a centered column and keeps **Enter: close** near the bottom. Shell help works with recognizable prompts in Kitty, SSH, mosh, and visible tmux panes. It skips coding-agent screens and ambiguous splits. Remote output and exit codes are limited to what Kitty can see.
+```sh
+KTM_ASSISTANT_API_KEY=sk-your-key-here
+# Optional; the defaults with its own key are shown:
+# KTM_ASSISTANT_BASE_URL=https://api.openai.com/v1
+# KTM_ASSISTANT_MODEL=gpt-6.2-sol
+```
+
+The assistant uses a key only with its own address. Its own key goes to `KTM_ASSISTANT_BASE_URL` or OpenAI, never to the monitor's gateway. The monitor's key never goes to a different `KTM_ASSISTANT_BASE_URL`. `KTM_ASSISTANT_MODEL` overrides the model in both cases. Without a usable key, the pane shows how to set one and automatic failure help is paused.
+
+**Ctrl+Option+Cmd+E** opens the pane and moves focus into it. In a shell, the pane explains the last completed command and its full available output, with a short fix for straightforward errors. In an agent or any other program, it summarizes the visible screen. Press the shortcut in the pane to return focus to the window it reads. A click works too.
+
+Answers lead with what matters: the task, its results, errors and their causes, and anything waiting for you. They stay short when little matters and say more when more does. Agent modes, key hints, and tmux's status line come up only when you ask about them. The agent's input box is never sent, because it can hold a placeholder or the agent's guess at the next step.
+
+**Automatic help** runs with `--shell-failure-help`. One second after a shell command fails in the focused window, the pane opens beside it with an explanation and a fix. Focus stays in the shell. If the model is unavailable, common errors get a local hint. Automatic help skips coding-agent screens and ambiguous splits.
+
+In the pane:
+
+- **Enter** sends a question. **Shift+Enter** adds a line, and pasted text stays in the draft until you press Enter.
+- **Esc** closes the pane. **Ctrl+C** stops an answer or clears the draft. **Up/Down** recall earlier questions.
+- `/more [question]` adds 200 earlier lines of output. Repeat it for more. The pane reads tmux history for local panes, and for remote panes behind SSH or mosh through non-interactive SSH. Otherwise it reads Kitty's scrollback. A mosh session without tmux keeps no history: scroll that window up to show the output, then ask again.
+- `/lang <language>` sets the answer language. `/lang auto` restores the default, which follows the language of your latest message.
+- `/clear` forgets the window's conversation. `/help` lists these commands.
+
+When the pane opens in a tab that uses another layout, the tab switches to `splits`. It returns to its previous layout when the pane closes. The pane masks common secret formats, such as API tokens, private keys, and `PASSWORD=` values, before screen text leaves your machine. Conversations stay in `~/.local/share/kitty-tab-monitor/assistant/` for 7 days. Remote output and exit codes are limited to what Kitty and tmux can see.
 
 ## Approval controls
 

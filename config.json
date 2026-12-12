@@ -1,5 +1,4 @@
 {
-  "model": "gpt-6.2-sol",
   "poll_interval": 5.0,
   "stable_polls": 2,
   "capture_lines": 40,

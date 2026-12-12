@@ -83,7 +83,7 @@ def _merge_approval_rules(sections: dict[str, str], local: str) -> tuple[str, st
 
 def _headers(cfg) -> dict:
     return {
-        "Authorization": f"Bearer {cfg.openai_api_key}",
+        "Authorization": f"Bearer {cfg.api_key}",
         "Content-Type": "application/json",
         # Gateways behind Cloudflare block the default urllib UA (403 error 1010).
         "User-Agent": _UA,
@@ -91,22 +91,26 @@ def _headers(cfg) -> dict:
     }
 
 
-def _post_stream(cfg, body: dict):
-    """POST a chat request; accept SSE and ordinary JSON gateway responses."""
-    deadline = time.monotonic() + _REQUEST_TIMEOUT_SECONDS
+def _post_stream(cfg, body: dict, on_text=None, timeout: float = _REQUEST_TIMEOUT_SECONDS):
+    """POST a chat request; accept SSE and ordinary JSON gateway responses.
+
+    `on_text` receives each streamed piece as it arrives. Non-SSE responses are
+    returned whole and never passed to it.
+    """
+    deadline = time.monotonic() + timeout
     req = urllib.request.Request(
-        cfg.openai_base_url.rstrip("/") + "/chat/completions",
+        cfg.base_url.rstrip("/") + "/chat/completions",
         data=json.dumps(body).encode(),
         headers=_headers(cfg),
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=_REQUEST_TIMEOUT_SECONDS) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             parts: list[str] = []
             raw_lines: list[str] = []
             for raw in resp:                       # iterate SSE lines as they arrive
                 if time.monotonic() >= deadline:
-                    return None, "request timed out after 60s"
+                    return None, f"request timed out after {timeout:g}s"
                 line = raw.decode("utf-8", "replace").strip()
                 if not line or not line.startswith("data:"):
                     if line:
@@ -119,12 +123,20 @@ def _post_stream(cfg, body: dict):
                     obj = json.loads(payload)
                 except json.JSONDecodeError:
                     continue
+                if isinstance(obj, dict) and obj.get("error") and not obj.get("choices"):
+                    # A gateway can report a failure inside an HTTP 200 stream.
+                    detail = obj["error"]
+                    if isinstance(detail, dict):
+                        detail = detail.get("message") or detail.get("type") or "error"
+                    return None, f"stream error: {str(detail)[:200]}"
                 choice = (obj.get("choices") or [{}])[0]
                 piece = (choice.get("delta") or {}).get("content")
                 if piece is None:                  # non-streaming-shaped chunk
                     piece = (choice.get("message") or {}).get("content")
                 if piece:
                     parts.append(piece)
+                    if on_text is not None:
+                        on_text(piece)
             text = "".join(parts)
             if text:
                 return text, None
@@ -238,8 +250,8 @@ def decide(
     cwd: str = "",
     session_type: str = "local",
 ):
-    if not cfg.openai_api_key:
-        return None, "no OPENAI_API_KEY set"
+    if not cfg.api_key:
+        return None, "no KTM_API_KEY set"
 
     try:
         default, sections = _approval_rules()
@@ -296,6 +308,9 @@ def decide(
     strict_body = {**body, "response_format": {"type": "json_object"}}
     text, err = _post_stream(cfg, strict_body)
     if err and ("response_format" in err or "json" in err.lower()):
+        text, err = _post_stream(cfg, body)
+    if err and err.startswith("stream error:"):
+        # An overloaded gateway can fail inside a 200 stream; retry once, as for a blank reply.
         text, err = _post_stream(cfg, body)
     if err:
         return None, err

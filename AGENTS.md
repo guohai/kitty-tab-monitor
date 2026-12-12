@@ -99,6 +99,42 @@ Never answer password, passphrase, PIN, OTP, token, or other secret-entry prompt
   line, and mode still match. Ignore footer hints that agents show, hide, or tick as the
   composer gains text (shortcut/agent hints, warnings, goal status, task counts).
 
+## Assistant Pane
+
+- The pane (`assistant_pane.py`) runs in a kitty split beside its target window, titled
+  `tab-monitor assistant` with user var `ktm_assistant_target`. It reads the target only
+  through `ls` and `get-text`. Never send text, keys, or focus to the target from the pane.
+- The shortcut and automatic failure help hand work to the pane through a per-window inbox.
+  Automatic delivery opens the pane without taking focus, and only while the failed command's
+  window still has keyboard focus and no draft. The shortcut takes focus.
+- Without `KTM_ASSISTANT_API_KEY`, share the monitor's `KTM_API_KEY`, `KTM_BASE_URL`, and
+  model. Pick the key and address as a pair: an assistant key never goes to the monitor's
+  gateway, and the monitor's key never goes to a different `KTM_ASSISTANT_BASE_URL`. With its
+  own key, the assistant defaults to OpenAI and `gpt-6.2-sol`. `KTM_ASSISTANT_MODEL` overrides
+  the model either way. Without a usable key, send nothing: the pane shows the setup message and
+  automatic failure help pauses.
+- Redact secrets from screen and earlier output before any request. Each request carries only
+  the newest screen; history keeps earlier questions and answers, not earlier screens.
+- Leave the agent's input box out of requests: it can hold a placeholder or the agent's guess at
+  the next step. Send agent mode and key-hint footers, Codex's model line, and tmux's status line
+  apart from the content, for use only when asked. Accept an input line only between Claude's
+  rules or above Codex's model line or a footer, never a menu row or a transcript line.
+- `/more` reads tmux history from the visible pane that matches the screen by content, locally
+  or remotely through `ssh -o BatchMode=yes` and `sh -c`, and otherwise kitty scrollback. Refuse
+  ambiguous matches, and never run tmux commands that change state. Processes kitty launches
+  inherit kitty's PATH, which lacks Homebrew when kitty starts from the Dock, so append the
+  common tool directories before running local tmux. Match tmux's physical rows against kitty
+  text read with wrap markers; plain `get-text` joins lines that wrapped in a narrowed pane.
+- Retry a model request once only when nothing has streamed yet and the failure is transient
+  (empty reply, error inside the stream, HTTP 429/5xx). Never retry over streamed text, and
+  never replace a partial answer with a local hint.
+- Switch a non-`splits` tab to `splits` while a pane is open. Restore the previous layout after
+  the tab's last pane closes. Record the tab at startup, because a closed window leaves `ls`.
+- On shutdown, ignore SIGHUP/SIGTERM, then save history before restoring the terminal. Kitty's
+  hangup must not interrupt the save, and terminal writes fail after kitty closes the window.
+- Keep per-window histories in a 0700 `assistant/` directory with 0600 files. Prune them after
+  7 days.
+
 ## Keep Awake
 
 - Hold one shared system-sleep inhibitor while any monitored tab has a confirmed running

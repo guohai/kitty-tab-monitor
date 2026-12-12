@@ -170,7 +170,7 @@ _PAGER_FOOTER = re.compile(
 # the session with an underscore, for example `[session_0:shell* 1:agent-`.
 _TMUX_STATUS_LINE = re.compile(
     r"^\[(?:"
-    r"[^\]\r\n]+\]\s*\d+:\S"                         # [session] 0:shell
+    r"[^\]\r\n]+\]\s*(?:<[^\r\n]*?)?\d+:\S"            # [session] 0:shell, or [session]<… 3:shell* when narrow
     r"|[^\]\r\n]+_\d+:\S+(?:\s+\d+:\S+)+"          # [session_0:shell 1:agent
     r")"
 )

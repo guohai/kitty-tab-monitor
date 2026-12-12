@@ -141,8 +141,10 @@ class KittyRC:
             raise RuntimeError("kitty @ ls failed: " + detail)
         return json.loads(r.stdout.decode())
 
-    def get_text(self, window_id: int, extent: str = "screen") -> str:
-        r = self._run(["get-text", "--match", f"id:{window_id}", "--extent", extent])
+    def get_text(self, window_id: int, extent: str = "screen", wrap_markers: bool = False) -> str:
+        """With `wrap_markers`, a bare CR marks where a long line wrapped at the window edge."""
+        r = self._run(["get-text", "--match", f"id:{window_id}", "--extent", extent,
+                       *(["--add-wrap-markers"] if wrap_markers else [])])
         if r.returncode != 0:
             detail = r.stderr.decode(errors="replace").strip()
             if not detail:
@@ -201,9 +203,36 @@ class KittyRC:
         r = self._run(["send-key", "--match", f"id:{window_id}", key])
         return r.returncode == 0
 
+    def launch_beside(
+        self, window_id: int, command: list[str], *, title: str, percent: int,
+        take_focus: bool, user_vars: dict | None = None,
+    ) -> int | None:
+        """Open a split window next to `window_id` in its own tab; return the new window id."""
+        r = self._run([
+            "launch", "--type=window", f"--title={title}",
+            "--match", f"window_id:{window_id}", "--next-to", f"id:{window_id}",
+            "--location=vsplit", f"--bias={percent}",
+            *([] if take_focus else ["--keep-focus"]),
+            *(f"--var={key}={value}" for key, value in (user_vars or {}).items()),
+            "--", *command,
+        ])
+        if r.returncode != 0:
+            return None
+        try:
+            return int(r.stdout.decode().strip())
+        except ValueError:
+            return None
+
+    def goto_layout(self, tab_id: int, layout: str) -> bool:
+        r = self._run(["goto-layout", "--match", f"id:{tab_id}", layout])
+        return r.returncode == 0
+
+    def focus_window(self, window_id: int) -> bool:
+        r = self._run(["focus-window", "--match", f"id:{window_id}"])
+        return r.returncode == 0
+
     def launch_focused_overlay(
-        self, window_id: int, command: list[str], *,
-        title: str = "tab-monitor shell help", wait: bool = False,
+        self, window_id: int, command: list[str], *, title: str, wait: bool = False,
     ) -> bool:
         """Open an overlay for the window currently receiving keyboard input."""
         if not any(w["window_id"] == window_id and w["has_keyboard_focus"]
@@ -229,6 +258,7 @@ def iter_windows(ls_data: list):
                     "os_window_id": osw.get("id"),
                     "tab_id": tab.get("id"),
                     "tab_title": tab.get("title", "") or "",
+                    "tab_layout": tab.get("layout", "") or "",
                     "window_id": w.get("id"),
                     "window_title": w.get("title", "") or "",
                     "foreground_processes": w.get("foreground_processes") or [],

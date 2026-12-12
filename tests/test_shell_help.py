@@ -7,7 +7,7 @@ from kitty_tab_monitor.config import Config
 from kitty_tab_monitor.kitty_rc import KittyRC
 from kitty_tab_monitor.shell_context import shell_round
 from kitty_tab_monitor.shell_help import (
-    FailureHelp, ModelHelpError, _explain_window, _help_layout, _local_hint, _manual_round, explain,
+    FailureHelp, ModelHelpError, _local_hint, _manual_round, explain, open_for_window,
 )
 
 
@@ -119,6 +119,14 @@ class ShellContextTests(unittest.TestCase):
         self.assertNotEqual(base.identity, shell_round(window, screen(tmux=(
             '[work]0:shell 1:agent*  "working" 07:37'))).identity)
 
+    def test_narrowing_the_tmux_window_keeps_the_identity(self):
+        # Opening the pane narrows the window; tmux then cuts its window list and drops spacing.
+        window = {"foreground_processes": [{"cmdline": ["tmux"]}]}
+        wide = shell_round(window, screen(tmux='[astation] 0:claude 1:zsh 2:codex- 3:zsh*  "Brents-Working-Truck" 00:50 12-Dec-26'))
+        narrow = shell_round(window, screen(tmux='[astation]<:zsh  2:codex- 3:zsh*"Brents-Working-Truck" 00:53 12-Dec-26'))
+        self.assertIsNotNone(narrow)
+        self.assertEqual(wide.identity, narrow.identity)
+
     def test_local_hints_match_the_command_and_visible_error_without_exit_status(self):
         window = {"foreground_processes": [{"cmdline": ["zsh"]}]}
         cases = (
@@ -151,60 +159,72 @@ class ShellContextTests(unittest.TestCase):
 
 class ShellHelpTests(unittest.TestCase):
     def setUp(self):
-        self.cfg = Config(openai_api_key="synthetic")
+        self.cfg = Config(api_key="monitor-gateway-key", base_url="https://gateway.example/v1",
+                          assistant_api_key="synthetic")
         self.rc = Mock(spec=KittyRC)
         self.rc.socket = "unix:/tmp/kitty-test"
         self.window = {"id": 7, "title": "remote shell", "is_focused": True,
                        "foreground_processes": [{"pid": 17, "cmdline": ["mosh-client"]}]}
         self.rc.ls.return_value = [{"is_focused": True, "tabs": [
-            {"is_active": True, "windows": [self.window]},
+            {"id": 3, "is_active": True, "layout": "fat", "windows": [self.window]},
         ]}]
         self.rc.get_text.return_value = screen()
-        self.scan = FailureHelp(self.cfg, self.rc, Mock(), lambda _: True, None)
+        self.log = Mock()
+        no_pause = patch("kitty_tab_monitor.shell_help.RETRY_PAUSE_SECONDS", 0)
+        no_pause.start()
+        self.addCleanup(no_pause.stop)
+        self.scan = FailureHelp(self.cfg, self.rc, self.log, lambda _: True, None)
 
-    def test_help_centers_content_and_keeps_the_close_hint_at_the_bottom(self):
-        hint = "\x1b[19;35H\x1b[2mEnter: close\x1b[22m"
-        content = "Shell command help\n\ngit status"
-        expected = "\x1b[2J\x1b[H" + "\r\n" * 6 + " " * 31 + "Shell command help"
-        self.assertTrue(_help_layout(content, 80, 20).startswith(expected))
-        for answer in (content, content + "\n\nShow the working tree status."):
-            self.assertTrue(_help_layout(answer, 80, 20).endswith(hint))
+    def run_scan_synchronously(self, clock, *times):
+        with patch.object(threading, "Thread", side_effect=lambda target, args, daemon: Mock(
+                start=lambda: target(*args))):
+            for value in times:
+                clock.return_value = value
+                self.scan.tick()
 
-    def test_help_keeps_long_content_in_scrollback_in_a_short_pane(self):
-        content = "Shell command help\n\n" + "x" * 70
-        rendered = _help_layout(content, 30, 5)
-        self.assertIn("\r\n".join((" " + "x" * 28, " " + "x" * 28, " " + "x" * 14))
-                      + "\r\n" * 4, rendered)
-        self.assertIn("\x1b[4;10H\x1b[2mEnter: close\x1b[22m", rendered)
-
-    def test_short_help_wraps_in_a_narrower_column_than_long_help(self):
-        line = "alpha " * 11 + "omega"
-        short = _help_layout("Shell command help\n\n" + line, 80, 20)
-        long = _help_layout("Shell command help\n\n" + "\n".join([line] * 12), 80, 20)
-
-        self.assertIn(" " * 16 + ("alpha " * 8).rstrip() + "\r\n", short)
-        self.assertIn(" " * 4 + line + "\r\n", long)
-
-    @patch("kitty_tab_monitor.shell_help._show")
+    @patch("kitty_tab_monitor.shell_help.FailureHelp._deliver")
     @patch("kitty_tab_monitor.shell_help._remember")
     @patch("kitty_tab_monitor.shell_help.explain", return_value="tmux select-pane -T claude")
     @patch("kitty_tab_monitor.shell_help.time.monotonic")
-    def test_automatic_waits_one_second_and_preserves_background_focus(self, clock, model, remember, show):
+    def test_automatic_waits_one_second_and_preserves_background_focus(self, clock, model, remember, deliver):
         self.window["is_focused"] = False
-        with patch.object(threading, "Thread", side_effect=lambda target, args, daemon: Mock(
-                start=lambda: target(*args))):
-            for value in (10, 10.99):
-                clock.return_value = value
-                self.scan.tick()
-                model.assert_not_called()
-            clock.return_value = 11
-            self.scan.tick()
-            self.scan.tick()
+        self.run_scan_synchronously(clock, 10, 10.99)
+        model.assert_not_called()
+        self.run_scan_synchronously(clock, 11, 11)
         model.assert_called_once()
         remember.assert_called_once()
-        show.assert_not_called()
+        deliver.assert_not_called()
         self.rc.send_key.assert_not_called()
         self.rc.send_text.assert_not_called()
+
+    @patch("kitty_tab_monitor.shell_help.open_assistant", return_value=True)
+    @patch("kitty_tab_monitor.shell_help.post_to_inbox")
+    @patch("kitty_tab_monitor.shell_help._remember")
+    @patch("kitty_tab_monitor.shell_help.explain", return_value="tmux select-pane -T claude")
+    @patch("kitty_tab_monitor.shell_help.time.monotonic")
+    def test_automatic_failure_opens_the_pane_without_taking_focus(self, clock, _model, _remember, inbox, opener):
+        self.run_scan_synchronously(clock, 10, 11, 11)
+
+        entry = inbox.call_args.args[2]
+        self.assertEqual(inbox.call_args.args[:2], ("unix:/tmp/kitty-test", 7))
+        self.assertEqual(entry["type"], "explanation")
+        self.assertEqual(entry["answer"], "tmux select-pane -T claude")
+        self.assertIn("$ tmux rename-panel claude", entry["context"])
+        self.assertIn("unknown command: rename-panel", entry["context"])
+        opener.assert_called_once_with(self.rc, self.cfg, 7, take_focus=False)
+        self.rc.send_key.assert_not_called()
+        self.rc.send_text.assert_not_called()
+        self.rc.focus_window.assert_not_called()
+
+    @patch("kitty_tab_monitor.shell_help.explain")
+    @patch("kitty_tab_monitor.shell_help.time.monotonic")
+    def test_failure_help_waits_for_the_assistant_key(self, clock, model):
+        self.cfg.assistant_api_key = ""
+        self.run_scan_synchronously(clock, 10, 11, 12)
+        model.assert_not_called()
+        self.rc.ls.assert_not_called()
+        self.assertEqual(self.log.call_count, 1)
+        self.assertIn("KTM_ASSISTANT_API_KEY", self.log.call_args.args[0])
 
     @patch("kitty_tab_monitor.shell_help.threading.Thread")
     @patch("kitty_tab_monitor.shell_help.time.monotonic")
@@ -220,59 +240,47 @@ class ShellHelpTests(unittest.TestCase):
         self.assertFalse(self.scan.pending)
         worker.assert_not_called()
 
-    @patch("kitty_tab_monitor.shell_help._show")
+    @patch("kitty_tab_monitor.shell_help.FailureHelp._deliver")
     @patch("kitty_tab_monitor.shell_help._remember")
-    def test_overlay_rechecks_input_after_model_returns(self, remember, show):
+    def test_pane_rechecks_input_after_model_returns(self, remember, deliver):
         command = shell_round(self.window, screen())
         self.scan.active = 1
-        self.scan.results.put((7, command.identity, "tmux select-pane -T claude", ""))
+        self.scan.results.put((7, command, "tmux select-pane -T claude", ""))
         self.rc.get_text.side_effect = [screen(), screen(draft="next command")]
 
         self.scan.tick()
 
         remember.assert_called_once()
-        show.assert_not_called()
+        deliver.assert_not_called()
 
-    @patch("kitty_tab_monitor.shell_help._show", return_value=True)
-    @patch("kitty_tab_monitor.shell_help._remembered", return_value="tmux select-pane -T claude")
-    @patch("kitty_tab_monitor.shell_help.explain")
-    def test_manual_shortcut_opens_saved_suggestion_without_request(self, model, _cached, show):
-        self.assertEqual(_explain_window(self.cfg, self.rc, 7), 0)
-        model.assert_not_called()
-        show.assert_called_once_with(self.rc, 7, "tmux select-pane -T claude")
-
-    @patch("kitty_tab_monitor.shell_help._show", return_value=True)
+    @patch("kitty_tab_monitor.shell_help.FailureHelp._deliver")
     @patch("kitty_tab_monitor.shell_help._remember")
-    @patch("kitty_tab_monitor.shell_help._remembered", return_value="")
-    @patch("kitty_tab_monitor.shell_help.explain", return_value="Renamed the tmux window.")
-    def test_manual_explains_success(self, model, _cached, _remember, show):
-        self.rc.get_text.return_value = screen(command="tmux rename-window claude", output="", status="")
-        self.assertEqual(_explain_window(self.cfg, self.rc, 7), 0)
-        self.assertFalse(model.call_args.args[1].failed)
-        self.assertFalse(model.call_args.kwargs["automatic"])
-        show.assert_called_once_with(self.rc, 7, "Renamed the tmux window.")
+    @patch("kitty_tab_monitor.shell_help.explain", side_effect=ModelHelpError("The model request failed (HTTP 400)."))
+    def test_provider_error_is_logged_without_opening_a_pane_or_caching(self, _model, remember, deliver):
+        command = shell_round(self.window, screen())
+        self.scan.active = 1
+        self.scan._request(7, command)
+        self.scan.tick()
+        deliver.assert_not_called()
+        remember.assert_not_called()
+        self.assertIn("HTTP 400", self.log.call_args.args[0])
 
-    @patch("kitty_tab_monitor.shell_help._show", return_value=True)
-    @patch("kitty_tab_monitor.shell_help._remember")
-    @patch("kitty_tab_monitor.shell_help._remembered", return_value="")
-    @patch("kitty_tab_monitor.shell_help.explain", return_value="Lists Atem's commands and options.")
-    def test_manual_explains_a_help_command_scrolled_off_screen(self, model, _cached, _remember, show):
-        output = ATEM_HELP + "\n" + "\n".join(f"output line {i}" for i in range(500))
-        full_text = screen(command="atem --help", output=output, status="").replace(
-            "\n$ \n\n", "\n(base) $\n\n",
-        )
-        visible = "\n".join(full_text.splitlines()[-25:])
-        self.rc.get_text.side_effect = lambda wid, extent="screen": (
-            "old output\n" + full_text if extent == "all" else visible
-        )
+    @patch("kitty_tab_monitor.shell_help.open_assistant", return_value=True)
+    @patch("kitty_tab_monitor.shell_help.post_to_inbox")
+    def test_shortcut_opens_the_pane_with_focus_and_asks_for_an_explanation(self, inbox, opener):
+        self.assertEqual(open_for_window(self.cfg, self.rc, 7), 0)
+        inbox.assert_called_once_with("unix:/tmp/kitty-test", 7, {"type": "explain"})
+        opener.assert_called_once_with(self.rc, self.cfg, 7, take_focus=True)
 
-        self.assertEqual(_explain_window(self.cfg, self.rc, 7), 0)
-        command = model.call_args.args[1]
-        self.assertEqual(command.command, "atem --help")
-        self.assertEqual(command.output, output)
-        self.assertFalse(model.call_args.kwargs["automatic"])
-        _cached.assert_called_once_with(self.rc, 7, command.identity + "-detailed")
-        show.assert_called_once_with(self.rc, 7, "Lists Atem's commands and options.")
+    @patch("kitty_tab_monitor.shell_help.open_assistant")
+    @patch("kitty_tab_monitor.shell_help.post_to_inbox")
+    def test_shortcut_inside_a_pane_returns_to_its_window(self, inbox, opener):
+        self.window["user_vars"] = {"ktm_assistant_target": "4"}
+        self.rc.focus_window.return_value = True
+        self.assertEqual(open_for_window(self.cfg, self.rc, 7), 0)
+        self.rc.focus_window.assert_called_once_with(4)
+        inbox.assert_not_called()
+        opener.assert_not_called()
 
     def test_manual_uses_kitty_command_output_at_a_local_prompt(self):
         self.window.update(foreground_processes=[{"cmdline": ["zsh"]}], at_prompt=True,
@@ -309,7 +317,7 @@ class ShellHelpTests(unittest.TestCase):
         self.assertNotEqual(command.identity, shell_round(self.window, text).identity)
         sent = []
 
-        def provider(_cfg, body):
+        def provider(_endpoint, body, **_options):
             sent.append(json.loads(body["messages"][-1]["content"]))
             if len(sent) == 1:
                 return None, "HTTP 400: maximum context length exceeded"
@@ -323,6 +331,62 @@ class ShellHelpTests(unittest.TestCase):
         self.assertTrue(sent[1]["output"].endswith("\nlast line"))
         self.assertIn("characters omitted", sent[1]["output"])
         self.assertIn("shortened output excerpt", answer)
+
+    @patch("kitty_tab_monitor.shell_help._post_stream")
+    def test_streamed_text_is_never_retried_or_hidden(self, request):
+        command = shell_round(self.window, screen(command="atem --help", output="x" * 3000, status=""),
+                              full_output=True)
+        pieces = []
+
+        def provider(_endpoint, _body, on_text=None, **_options):
+            on_text("Partial answer")
+            return None, "HTTP 400: maximum context length exceeded"
+
+        request.side_effect = provider
+        with self.assertRaises(ModelHelpError):
+            explain(self.cfg, command, automatic=False, on_text=pieces.append)
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(pieces, ["Partial answer"])
+
+        hinted = shell_round(self.window, screen(command="git statsu", status=" C:1",
+                                                 output="git: 'statsu' is not a git command."))
+        with self.assertRaises(ModelHelpError):  # no local hint after a partial answer
+            explain(self.cfg, hinted, automatic=False, on_text=pieces.append)
+        self.assertIn("Showing a local hint", explain(self.cfg, hinted, automatic=True))
+
+    @patch("kitty_tab_monitor.shell_help._post_stream")
+    def test_a_passing_gateway_failure_is_retried_once(self, request):
+        command = shell_round(self.window, screen(command="git statsu", status=" C:1"))
+        request.side_effect = [(None, "stream error: overloaded"), ("Did you mean status?", None)]
+        self.assertEqual(explain(self.cfg, command, automatic=True), "Did you mean status?")
+        request.side_effect = [("", None), ("", None), ("unused", None)]
+        with self.assertRaises(ModelHelpError):
+            explain(self.cfg, command, automatic=False)
+        self.assertEqual(request.call_count, 4)
+        request.side_effect = [(None, "HTTP 401: bad key"), ("unused", None)]
+        with self.assertRaises(ModelHelpError):
+            explain(self.cfg, command, automatic=False)
+        self.assertEqual(request.call_count, 5)
+
+    @patch("kitty_tab_monitor.shell_help._post_stream", return_value=("Git reported an error.", None))
+    def test_an_assistant_key_uses_the_assistant_endpoint_never_the_monitor_gateway(self, request):
+        self.cfg.assistant_model = "assistant-model"
+        command = shell_round(self.window, screen(command="git status", status=" C:1"))
+        explain(self.cfg, command, automatic=False, language="Always reply in German.")
+        endpoint, body = request.call_args.args
+        self.assertEqual(endpoint.base_url, "https://api.openai.com/v1")
+        self.assertEqual(endpoint.api_key, "synthetic")
+        self.assertEqual(body["model"], "assistant-model")
+        self.assertTrue(body["messages"][0]["content"].endswith("Always reply in German."))
+
+    def test_without_an_assistant_key_nothing_is_sent(self):
+        self.cfg.assistant_api_key = ""
+        command = shell_round(self.window, screen(command="git status", status=" C:1"))
+        with patch("kitty_tab_monitor.shell_help._post_stream") as request:
+            with self.assertRaises(ModelHelpError) as raised:
+                explain(self.cfg, command, automatic=False)
+        request.assert_not_called()
+        self.assertIn("assistant key", str(raised.exception))
 
     @patch("kitty_tab_monitor.shell_help._post_stream", return_value=("Git reported an error.", None))
     def test_manual_explanation_keeps_known_exit_statuses(self, request):
@@ -339,25 +403,16 @@ class ShellHelpTests(unittest.TestCase):
             self.window, screen(output="\n".join(f"Output line {i}" for i in range(12)), status=""),
         )
         straightforward = shell_round(self.window, screen())
-        for command, automatic, detailed, length in (
-            (substantial, False, True, 3000),
-            (straightforward, False, False, 2400),
-            (substantial, True, False, 2400),
+        for command, automatic, detailed in (
+            (substantial, False, True),
+            (straightforward, False, False),
+            (substantial, True, False),
         ):
             with self.subTest(automatic=automatic, detailed=detailed):
-                self.assertEqual(len(explain(self.cfg, command, automatic)), length)
+                self.assertEqual(len(explain(self.cfg, command, automatic)), 3000)
                 prompt = request.call_args.args[1]["messages"][0]["content"]
                 self.assertIn("give the corrected command or next action", prompt)
                 self.assertEqual("Explain substantial output" in prompt, detailed)
-
-    @patch("kitty_tab_monitor.shell_help._show", return_value=True)
-    @patch("kitty_tab_monitor.shell_help.explain")
-    def test_manual_ignores_scrollback_after_a_prompt_change(self, model, show):
-        full_text = screen(command="atem --help", output=ATEM_HELP, status="")
-        self.rc.get_text.side_effect = [full_text.split("\n", 5)[-1], screen(command="git status")]
-        self.assertEqual(_explain_window(self.cfg, self.rc, 7), 0)
-        model.assert_not_called()
-        show.assert_called_once_with(self.rc, 7, "No completed shell command and output could be identified here.")
 
     @patch("kitty_tab_monitor.shell_help._post_stream", return_value=("tmux rename-window claude\x1b\x07", None))
     def test_model_receives_only_the_command_and_bounded_output(self, request):
@@ -376,27 +431,3 @@ class ShellHelpTests(unittest.TestCase):
         self.assertIn("tmux rename-window hello", answer)
         self.assertIn("HTTP 400", answer)
         self.assertNotIn("untrusted response body", answer)
-
-    @patch("kitty_tab_monitor.shell_help._show")
-    @patch("kitty_tab_monitor.shell_help._remember")
-    @patch("kitty_tab_monitor.shell_help.explain", side_effect=ModelHelpError("The model request failed (HTTP 400)."))
-    def test_unhandled_provider_error_is_visible_and_not_cached(self, _model, remember, show):
-        command = shell_round(self.window, screen())
-        self.scan.active = 1
-        self.scan._request(7, command)
-        self.scan.tick()
-        show.assert_called_once_with(self.rc, 7, "The model request failed (HTTP 400).")
-        remember.assert_not_called()
-
-    def test_overlay_requires_the_focused_source_window(self):
-        rc = KittyRC()
-        rc.ls = self.rc.ls
-        rc._run = Mock(return_value=Mock(returncode=0))
-        self.assertTrue(rc.launch_focused_overlay(7, ["python3", "/script", "--display=answer"]))
-        args = rc._run.call_args.args[0]
-        self.assertEqual(args[args.index("--match") + 1], "window_id:7 and state:focused")
-        self.assertEqual(args[args.index("--source-window") + 1], "id:7 and state:focused")
-        self.window["is_focused"] = False
-        rc._run.reset_mock()
-        self.assertFalse(rc.launch_focused_overlay(7, ["python3", "/script", "--display=answer"]))
-        rc._run.assert_not_called()

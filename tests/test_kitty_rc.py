@@ -3,9 +3,27 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from kitty_tab_monitor.kitty_rc import KittyRC, _cwd_path, _workspace_for_cwd, iter_windows
+
+
+class FocusedOverlayTests(unittest.TestCase):
+    def test_overlay_requires_the_focused_source_window(self):
+        window = {"id": 7, "title": "agent", "is_focused": True}
+        rc = KittyRC()
+        rc.ls = Mock(return_value=[{"is_focused": True, "tabs": [
+            {"id": 3, "is_active": True, "layout": "fat", "windows": [window]}]}])
+        rc._run = Mock(return_value=Mock(returncode=0))
+        self.assertTrue(rc.launch_focused_overlay(7, ["python3", "/lightbox"], title="preview"))
+        args = rc._run.call_args.args[0]
+        self.assertEqual(args[args.index("--match") + 1], "window_id:7 and state:focused")
+        self.assertEqual(args[args.index("--source-window") + 1], "id:7 and state:focused")
+        self.assertIn("--title=preview", args)
+        window["is_focused"] = False
+        rc._run.reset_mock()
+        self.assertFalse(rc.launch_focused_overlay(7, ["python3", "/lightbox"], title="preview"))
+        rc._run.assert_not_called()
 
 
 class WorkspaceTests(unittest.TestCase):

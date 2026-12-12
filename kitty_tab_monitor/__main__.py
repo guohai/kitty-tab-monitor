@@ -7,7 +7,7 @@ import threading
 import time
 from pathlib import Path
 
-from .config import Config
+from .config import Config, monitor_key_problem
 from .locking import FileLock, monitor_lock_path
 from .monitor import Monitor
 from .shell_help import FailureHelp
@@ -42,7 +42,7 @@ def build_parser(default_config: str) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--shell-failure-help", action="store_true",
-        help="show model suggestions for regular shell failures in a kitty overlay",
+        help="explain failed shell commands in the assistant pane beside the shell",
     )
     parser.add_argument(
         "--auto-mode-fallback-seconds",
@@ -118,8 +118,9 @@ def main() -> None:
         cfg.keep_awake_lease_seconds = args.keep_awake_lease_seconds
 
     log = make_logger(cfg)
-    if not cfg.openai_api_key:
-        log("ERROR: OPENAI_API_KEY not set (env or config). Exiting.")
+    problem = monitor_key_problem(cfg)
+    if problem:
+        log(f"ERROR: {problem}. Exiting.")
         sys.exit(2)
 
     mon = Monitor(cfg, log)

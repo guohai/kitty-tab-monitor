@@ -2,6 +2,7 @@ import unittest
 import re
 
 from kitty_tab_monitor.detector import (
+    _TMUX_STATUS_LINE,
     StabilityTracker,
     decision_signature,
     interaction_surface,
@@ -446,6 +447,12 @@ class StabilityTests(unittest.TestCase):
                 screen = f"diff --git a/file b/file\n+new line\n{footer}"
                 self.assertTrue(looks_like_pager(screen))
                 self.assertFalse(looks_like_decision(screen)[0])
+
+    def test_tmux_status_line_cut_short_by_a_narrow_pane_is_recognized(self):
+        # tmux marks a window list cut on the left with "<".
+        self.assertTrue(_TMUX_STATUS_LINE.match('[astation]<:zsh  2:codex- 3:zsh*"Brents-Working-Truck" 00:53 12-Dec-26'))
+        self.assertTrue(_TMUX_STATUS_LINE.match('[astation] 0:claude 1:zsh 2:codex- 3:zsh*  "Brents-Working-Truck" 00:50 12-Dec-26'))
+        self.assertFalse(_TMUX_STATUS_LINE.match("[INFO]< connection reset by peer"))
 
     def test_pager_detection_ignores_tmux_status_line(self):
         screen = (

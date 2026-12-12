@@ -70,6 +70,20 @@ class ShellRound:
         return bool(self.exit_code or _ERROR.search(self.output))
 
 
+_TMUX_ACTIVE_WINDOW = re.compile(r"\d+:[^\s\"]*\*")
+
+
+def _tmux_identity(status_line: str) -> str:
+    """The session and active window from tmux's status line.
+
+    The clock and pane title change on their own, and a narrow pane cuts the window list (`<`, `>`),
+    but tmux always keeps the active window visible.
+    """
+    line = status_line.strip()
+    session = line[:line.index("]") + 1] if "]" in line else line.split()[0]
+    active = _TMUX_ACTIVE_WINDOW.search(line[len(session):])
+    return f"{session} {active.group()}" if active else session
+
 def _launches_agent(command: str) -> bool:
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
@@ -142,8 +156,7 @@ def shell_round(window: dict, screen: str, *, full_output: bool = False,
         lines = lines[-_AUTOMATIC_HISTORY_LINES:]
     tmux = ""
     if lines and _TMUX_STATUS_LINE.match(lines[-1].lstrip()):
-        # tmux's quoted pane title and clock can change without a pane switch.
-        tmux = re.split(r'\s+"|\s{3,}', lines.pop().strip(), maxsplit=1)[0].rstrip()
+        tmux = _tmux_identity(lines.pop())
     while lines and not lines[-1].strip():
         lines.pop()
     if len(lines) < 2:
